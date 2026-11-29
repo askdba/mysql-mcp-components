@@ -2,7 +2,7 @@
 
 ## [Unreleased]
 
-## [1.0.0-rc.1] - 2026-11-27
+## [1.0.0-rc.1] - 2026-11-29
 
 The first release from this repository.
 
