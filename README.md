@@ -12,7 +12,7 @@ mysql-mcp-server stays the primary product: it is the only option for MySQL 8.0,
 
 ## Use
 
-- **Docker:** `ghcr.io/askdba/mysql-mcp:<8.4|9.7|26.10>` is the official MySQL image of that release with `component_mcp_guard` and the tool pack installed on first start.
+- **Docker:** `ghcr.io/askdba/mysql-mcp:<8.4|9.7|26.10>` is the official MySQL image of that release with `component_mcp_guard` and the tool pack installed on first start. The 26.10 image also has `component_mcp`: set `MYSQL_MCP_USER`, `MYSQL_MCP_PASSWORD` and `MYSQL_MCP_HTTP_TOKEN`, and MCP clients connect to `https://<host>:33480/mcp` with no mysql-mcp-server ([settings](docs/MCP_COMPONENTS.md#docker-images-mysql-mcp)).
 - **Build:** `scripts/build-components-docker.sh mysql-<version> dist/<dir>` builds the guard for that exact MySQL release (a component works only on the release it was built against). Add `BUILD_ENDPOINT=ON` for `component_mcp` on 26.10. Requires Docker.
 - **Tool pack only:** `mysql-mcp-server install-schema`, or run [`sql/mcp/mysql_mcp.sql`](sql/mcp/mysql_mcp.sql).
 
