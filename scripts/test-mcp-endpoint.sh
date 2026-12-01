@@ -464,7 +464,7 @@ rm -f "$inflight_out"
 expect "... and the endpoint still serves" "$(rpc tok-123 '{"jsonrpc":"2.0","id":1,"method":"ping"}')" '"result":\{\}'
 
 sql "UNINSTALL COMPONENT 'file://component_mcp'" >/dev/null
-expect "reinstall mapped to app, with allowed origins and masked columns" "$(sql "INSTALL COMPONENT 'file://component_mcp' SET GLOBAL mcp_http.port = 33480, GLOBAL mcp_http.account = 'app@%', GLOBAL mcp_http.token_sha256 = '$TOKEN_HEX', GLOBAL mcp_http.allowed_origins = 'http://localhost:6274, https://Inspector.example', GLOBAL mcp_http.mask_columns = ' secret, PASS ,, ÉMAIL,	пароль , token ', GLOBAL mcp_http.query_timeout_seconds = 3")" "^$"
+expect "reinstall mapped to app, with allowed origins and masked columns" "$(sql "INSTALL COMPONENT 'file://component_mcp' SET GLOBAL mcp_http.port = 33480, GLOBAL mcp_http.account = 'app@%', GLOBAL mcp_http.token_sha256 = '$TOKEN_HEX', GLOBAL mcp_http.allowed_origins = 'http://localhost:6274, https://Inspector.example', GLOBAL mcp_http.mask_columns = ' secret, PASS ,, ÉMAIL,	пароль , token , name', GLOBAL mcp_http.query_timeout_seconds = 3")" "^$"
 # A statement that runs past mcp_http.query_timeout_seconds is stopped (KILL QUERY), whatever it
 # is: one that never ends would hold its I/O thread and the connections queued on it.
 # A statement interrupted with an error fails with 1317 and says why; one that ends without an
@@ -511,6 +511,10 @@ expect "masked columns: binary values are masked too" "$(call run_query '{"sql":
 # no-break space U+00A0 after "token") in the patterns.
 expect "masked columns: Unicode case and whitespace as in Go" "$(call run_query '{"sql":"SELECT \"a\" AS `émail`, \"b\" AS `ПАРОЛЬ`, \"c\" AS api_token, \"d\" AS ok"}')" 'émail\\":\\"\*{8}\\",\\"ПАРОЛЬ\\":\\"\*{8}\\",\\"api_token\\":\\"\*{8}\\",\\"ok\\":\\"d\\"'
 expect "masked columns: lowercase that grows in UTF-8 (U+023E) still matches" "$(call run_query '{"sql":"SELECT \"a\" AS `Ⱦsecret`"}')" 'Ⱦsecret\\":\\"\*{8}\\"'
+# As mysql-mcp-server, masking applies to run_query results only: catalog tools return metadata
+# (here TABLE_NAME, which the "name" pattern matches), unmasked.
+expect "masking does not apply to catalog tools (TABLE_NAME kept)" "$(call list_tables '{"database":"d1"}')" 'TABLE_NAME\\":\\"big\\"'
+expect "... while run_query columns are masked" "$(call run_query '{"sql":"SELECT \"x\" AS table_name"}')" 'table_name\\":\\"\*{8}\\"'
 expect "an allowed Origin passes" "$(rpc_origin http://localhost:6274 '{"jsonrpc":"2.0","id":1,"method":"ping"}')" '"result":\{\}'
 expect "allowed origins match case-insensitively, spaces trimmed" "$(rpc_origin https://inspector.example '{"jsonrpc":"2.0","id":1,"method":"ping"}')" '"result":\{\}'
 # CORS for an allowed browser origin: the preflight is answered and replies name the origin.
