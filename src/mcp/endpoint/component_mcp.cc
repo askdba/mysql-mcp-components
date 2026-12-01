@@ -1545,8 +1545,6 @@ const std::vector<PackTool> &pack_tools() {
       {"list_status", "List MySQL server status variables", "list_status", {{"pattern", false}}},
       {"list_variables", "List MySQL server configuration variables", "list_variables",
        {{"pattern", false}}},
-      {"vector_info", "List vector columns and their properties in a database", "vector_columns",
-       {{"database", true}, {"table", false}}},
   };
   return tools;
 }
@@ -1581,6 +1579,70 @@ std::optional<std::string> pack_args(const PackTool &tool, const rapidjson::Valu
     args += value && (a.required || !value->empty()) ? text_literal(*value) : "NULL";
   }
   return args;
+}
+
+// A row's value for key as a string, or "" (values are strings, null, or {"base64": ...}).
+std::string row_string(const rapidjson::Value &row, const char *key) {
+  if (!row.IsObject() || !row.HasMember(key) || !row[key].IsString()) return "";
+  return std::string(row[key].GetString(), row[key].GetStringLength());
+}
+
+// vector_info, as mysql-mcp-server: each VECTOR column of the database (or table) with its
+// dimensions and, if it has one, its index (mysql_mcp.vector_columns, then
+// mysql_mcp.vector_column_index per column), the server version, and vector_support (always true
+// here: component_mcp runs on MySQL 26.10, which has VECTOR).
+void vector_info(const rapidjson::Value &params, Json &out, const std::string &account) {
+  const auto database = string_arg(params, "database");
+  if (!database || database->empty()) {
+    tool_result(out, "vector_info needs a non-empty string argument database", true);
+    return;
+  }
+  const auto table = string_arg(params, "table");
+  if (!table && has_arg(params, "table")) {
+    tool_result(out, "vector_info's argument table must be a string", true);
+    return;
+  }
+  const std::string tbl = table && !table->empty() ? text_literal(*table) : "NULL";
+  const auto fail = [&out](const SqlResult &r) {
+    tool_result(out, "Error " + std::to_string(r.sql_errno) + ": " + r.error, true);
+  };
+  const SqlResult version = run_as(account, "SELECT VERSION() AS v");
+  if (!version.ok) return fail(version);
+  const SqlResult cols = run_as(
+      account, "CALL mysql_mcp.vector_columns(" + text_literal(*database) + ", " + tbl + ")");
+  if (!cols.ok) return fail(cols);
+  Json reply(rapidjson::kObjectType);
+  auto &a = reply.GetAllocator();
+  rapidjson::Value columns(rapidjson::kArrayType);
+  for (const auto &row : cols.rows.GetArray()) {
+    const std::string t = row_string(row, "TABLE_NAME"), c = row_string(row, "COLUMN_NAME"),
+                      type = row_string(row, "COLUMN_TYPE");
+    rapidjson::Value info(rapidjson::kObjectType);
+    info.AddMember("table", rapidjson::Value(t.c_str(), a), a);
+    info.AddMember("column", rapidjson::Value(c.c_str(), a), a);
+    // "vector(768)": the dimensions; 0 if the type has none.
+    long dims = 0;
+    if (const size_t open = type.find('('); open != std::string::npos)
+      dims = std::strtol(type.c_str() + open + 1, nullptr, 10);
+    info.AddMember("dimensions", static_cast<int64_t>(dims), a);
+    const SqlResult index =
+        run_as(account, "CALL mysql_mcp.vector_column_index(" + text_literal(*database) + ", " +
+                            text_literal(t) + ", " + text_literal(c) + ")");
+    if (!index.ok) return fail(index);
+    if (index.rows.Size() > 0) {
+      const std::string name = row_string(index.rows[0], "INDEX_NAME"),
+                        itype = row_string(index.rows[0], "INDEX_TYPE");
+      if (!name.empty()) info.AddMember("index_name", rapidjson::Value(name.c_str(), a), a);
+      if (!itype.empty()) info.AddMember("index_type", rapidjson::Value(itype.c_str(), a), a);
+    }
+    columns.PushBack(info, a);
+  }
+  reply.AddMember("columns", columns, a);
+  reply.AddMember("vector_support", true, a);
+  const std::string v = version.rows.Size() > 0 ? row_string(version.rows[0], "v") : "";
+  reply.AddMember("mysql_version", rapidjson::Value(v.c_str(), a), a);
+  if (cols.truncated) reply.AddMember("truncated", true, a);
+  tool_result(out, to_string(reply), false);
 }
 
 // search_schema, as mysql-mcp-server: tables matching the pattern, then columns, up to kMaxRows
@@ -1684,6 +1746,9 @@ void call_tool(const rapidjson::Value &params, Json &out, const std::string &acc
   } else if (name == "search_schema") {
     search_schema(params, out, account);
     return;
+  } else if (name == "vector_info") {
+    vector_info(params, out, account);
+    return;
   } else if (const PackTool *tool = find_pack_tool(name)) {
     const auto args = pack_args(*tool, params, out);
     if (!args) return;
@@ -1762,6 +1827,8 @@ void list_tools(Json &out) {
     list.PushBack(tool, a);
   };
   for (const PackTool &t : pack_tools()) add(t.name, t.description, t.args);
+  add("vector_info", "List vector columns and their properties in a database",
+      {{"database", true}, {"table", false}});
   add("search_schema", "Find tables and columns matching a pattern across databases",
       {{"pattern", true}, {"database", false}});
   out.AddMember("result", rapidjson::Value(tools, out.GetAllocator()), out.GetAllocator());

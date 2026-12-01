@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- **`vector_info` returns what mysql-mcp-server's does:** each VECTOR column with its table, dimensions and index (`index_name`, `index_type`, when it has one), plus `vector_support` and `mysql_version`. It returned only the rows of `mysql_mcp.vector_columns`.
+
 ## [1.0.0-rc.1] - 2026-11-29
 
 The first release from this repository.
