@@ -89,6 +89,7 @@ CREATE TABLE d3.parent (id INT PRIMARY KEY, name VARCHAR(20), KEY name_idx (name
 CREATE TABLE d3.child (id INT PRIMARY KEY, parent_id INT, FOREIGN KEY fk_parent (parent_id) REFERENCES d3.parent (id));
 CREATE VIEW d3.parent_names AS SELECT name FROM d3.parent;
 CREATE TABLE d3.parts (id INT) PARTITION BY HASH (id) PARTITIONS 2;
+CREATE TABLE d3.emb (id INT PRIMARY KEY, v VECTOR(3));
 GRANT SELECT, SHOW VIEW ON d3.* TO mcp@'%';
 SQL
 expect "show_create_table" "$(call show_create_table '{"database":"d3","table":"parent"}')" 'CREATE TABLE `parent`.*"isError":false'
@@ -101,7 +102,9 @@ expect "database_size, database optional" "$(call database_size '{}')" 'd3.*"isE
 expect "list_variables with a pattern" "$(call list_variables '{"pattern":"version_comment"}')" 'version_comment.*"isError":false'
 expect "list_status with a pattern" "$(call list_status '{"pattern":"Uptime"}')" 'Uptime.*"isError":false'
 expect "list_triggers, list_procedures, list_functions (none here)" "$(call list_triggers '{"database":"d3"}' | grep -c '"isError":false') $(call list_procedures '{"database":"d3"}' | grep -c '"isError":false') $(call list_functions '{"database":"d3"}' | grep -c '"isError":false')" "^1 1 1$"
-expect "vector_info (no vector columns here)" "$(call vector_info '{"database":"d3"}')" 'rows\\":\[\].*"isError":false'
+expect "vector_info, as mysql-mcp-server: columns with dimensions, version" "$(call vector_info '{"database":"d3"}')" 'columns\\":\[\{\\"table\\":\\"emb\\",\\"column\\":\\"v\\",\\"dimensions\\":3\}\],\\"vector_support\\":true,\\"mysql_version\\":\\"26\.10\.[0-9]+\\".*"isError":false'
+expect "vector_info for a table without vector columns" "$(call vector_info '{"database":"d3","table":"parent"}')" 'columns\\":\[\],\\"vector_support\\":true.*"isError":false'
+expect "vector_info without a database is a tool error" "$(call vector_info '{}')" 'needs a non-empty string argument database.*"isError":true'
 expect "search_schema: tables and columns" "$(call search_schema '{"pattern":"%parent%","database":"d3"}')" 'tables\\":\[.*parent.*columns\\":\[.*parent_id.*truncated\\":false.*"isError":false'
 # The match limit: exactly 1000 matches are complete, 1001 are truncated to 1000.
 cols=$(seq -f 'zq_%04g INT' 1 1000 | paste -sd, -)
