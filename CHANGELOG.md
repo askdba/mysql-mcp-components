@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- **`mcp_http.mask_columns` applies to `run_query` results only**, as mysql-mcp-server's `MYSQL_MCP_MASK_COLUMNS` does. It also masked the catalog tools' results, so a pattern such as `name` or `type` hid table and column names (and `TABLE_NAME`, `COLUMN_TYPE`, ...) in `list_tables`, `describe_table` and the other catalog tools.
+
 ## [1.0.0-rc.1] - 2026-11-29
 
 The first release from this repository.

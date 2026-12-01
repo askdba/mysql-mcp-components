@@ -1306,8 +1306,9 @@ bool guard_operational(MYSQL_H h) {
   return verified.load();
 }
 
-// Runs one statement as account (user@host) and returns its first result set.
-SqlResult run_as(const std::string &account, const std::string &sql) {
+// Runs one statement as account (user@host) and returns its first result set; with mask, the
+// columns mcp_http.mask_columns names are masked (run_query only).
+SqlResult run_as(const std::string &account, const std::string &sql, bool mask = false) {
   SqlResult r;
   const size_t at = account.rfind('@');
   if (at == std::string::npos) {
@@ -1417,9 +1418,12 @@ SqlResult run_as(const std::string &account, const std::string &sql) {
                                                             &name);
           names[i] = name != nullptr ? name : "col" + std::to_string(i + 1);
         }
-        const std::vector<std::string> patterns = mask_patterns();
+        // mcp_http.mask_columns applies to run_query results only, as mysql-mcp-server's
+        // MYSQL_MCP_MASK_COLUMNS: catalog tools return metadata, which a pattern such as "name"
+        // or "type" would otherwise hide (and internal lookups would then use masked values).
+        const std::vector<std::string> patterns = mask ? mask_patterns() : std::vector<std::string>{};
         std::vector<bool> masked(n);
-        for (unsigned int i = 0; i < n; ++i) masked[i] = masked_column(names[i], patterns);
+        for (unsigned int i = 0; i < n; ++i) masked[i] = mask && masked_column(names[i], patterns);
         auto &a = r.rows.GetAllocator();
         MYSQL_ROW_H row = nullptr;
         ulong *lengths = nullptr;
@@ -1692,7 +1696,7 @@ void call_tool(const rapidjson::Value &params, Json &out, const std::string &acc
     tool_result(out, "unknown tool: " + name, true);
     return;
   }
-  SqlResult r = run_as(account, sql);
+  SqlResult r = run_as(account, sql, /*mask=*/name == "run_query");
   if (!r.ok) {
     tool_result(out, "Error " + std::to_string(r.sql_errno) + ": " + r.error, true);
     return;
