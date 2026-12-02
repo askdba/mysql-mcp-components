@@ -2,7 +2,7 @@
 
 Server-side components for [mysql-mcp-server](https://github.com/askdba/mysql-mcp-server), designed in its [RFC 0001](https://github.com/askdba/mysql-mcp-server/blob/main/docs/rfc/0001-mysql-component-architecture.md). `scripts/build-components-docker.sh mysql-<version> <out-dir>` builds `component_mcp_guard.so` for that exact MySQL release (add `BUILD_ENDPOINT=ON` for `component_mcp` on 26.10). They were developed in [askdba/myvector](https://github.com/askdba/myvector), where their earlier issues and pull requests live.
 
-Release **1.0.0-rc.1** (the components share the repository's version; the tool pack has its own).
+Release **1.0.0-rc.2** (the components share the repository's version; the tool pack has its own).
 
 | Component | What it is | Servers |
 |---|---|---|
