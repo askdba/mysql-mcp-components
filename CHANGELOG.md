@@ -2,7 +2,7 @@
 
 ## [Unreleased]
 
-## [1.0.0-rc.2] - 2026-12-01
+## [1.0.0-rc.2] - 2026-12-02
 
 - **`mcp_http.mask_columns` applies to `run_query` results only**, as mysql-mcp-server's `MYSQL_MCP_MASK_COLUMNS` does. It also masked the catalog tools' results, so a pattern such as `name` or `type` hid table and column names (and `TABLE_NAME`, `COLUMN_TYPE`, ...) in `list_tables`, `describe_table` and the other catalog tools.
 - **`vector_info` returns what mysql-mcp-server's does:** each VECTOR column with its table, dimensions and index (`index_name`, `index_type`, when it has one), plus `vector_support` and `mysql_version`. It returned only the rows of `mysql_mcp.vector_columns`.
