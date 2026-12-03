@@ -134,17 +134,19 @@ jobs:
           MYSQL_RELEASE: ${{ matrix.mysql-release }}
         run: |
           base="ghcr.io/${OWNER}/mysql-mcp"
-          {
-            echo 'list<<EOF'
-            echo "${base}:${MYSQL_VERSION}"
-            echo "${base}:${MYSQL_RELEASE}"
-            if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
-              version="${GITHUB_REF_NAME#v}"
-              echo "${base}:${MYSQL_VERSION}-${version}"
-              echo "${base}:${MYSQL_RELEASE}-${version}"
+          tags="${base}:${MYSQL_VERSION}"$'\n'"${base}:${MYSQL_RELEASE}"
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            version="${GITHUB_REF_NAME#v}"
+            # A Docker tag allows only A-Z a-z 0-9 _ . - (no "+" of semver build metadata): such a
+            # version gets no pinned tags, rather than failing the whole publish.
+            if [[ "$version" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]]; then
+              tags+=$'\n'"${base}:${MYSQL_VERSION}-${version}"$'\n'"${base}:${MYSQL_RELEASE}-${version}"
+            else
+              echo "::warning::release tag $GITHUB_REF_NAME is not a valid image tag suffix; publishing only the moving tags"
             fi
-            echo EOF
-          } >>"$GITHUB_OUTPUT"
+          fi
+          printf '%s\n' "$tags"
+          { echo 'list<<EOF'; printf '%s\n' "$tags"; echo EOF; } >>"$GITHUB_OUTPUT"
 
       - name: Build and push
         uses: docker/build-push-action@v5
