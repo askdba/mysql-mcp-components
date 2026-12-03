@@ -123,6 +123,29 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      # <mysql-version> and <mysql-release> move with each release; on a release tag,
+      # <mysql-version>-<components version> and <mysql-release>-<components version> (e.g.
+      # 26.10-1.0.0, from tag v1.0.0) pin one release of the components.
+      - name: Image tags
+        id: tags
+        env:
+          OWNER: ${{ github.repository_owner }}
+          MYSQL_VERSION: ${{ matrix.mysql-version }}
+          MYSQL_RELEASE: ${{ matrix.mysql-release }}
+        run: |
+          base="ghcr.io/${OWNER}/mysql-mcp"
+          {
+            echo 'list<<EOF'
+            echo "${base}:${MYSQL_VERSION}"
+            echo "${base}:${MYSQL_RELEASE}"
+            if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+              version="${GITHUB_REF_NAME#v}"
+              echo "${base}:${MYSQL_VERSION}-${version}"
+              echo "${base}:${MYSQL_RELEASE}-${version}"
+            fi
+            echo EOF
+          } >>"$GITHUB_OUTPUT"
+
       - name: Build and push
         uses: docker/build-push-action@v5
         with:
@@ -130,8 +153,6 @@ jobs:
           file: docker/mysql-mcp/Dockerfile
           platforms: linux/amd64,linux/arm64
           push: ${{ env.PUSH == 'true' }}
-          tags: |
-            ghcr.io/${{ github.repository_owner }}/mysql-mcp:${{ matrix.mysql-version }}
-            ghcr.io/${{ github.repository_owner }}/mysql-mcp:${{ matrix.mysql-release }}
+          tags: ${{ steps.tags.outputs.list }}
           build-args: |
             MYSQL_VERSION=${{ matrix.mysql-release }}
