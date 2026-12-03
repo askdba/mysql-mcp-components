@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- **Image tags with the components' version**, such as `mysql-mcp:26.10-1.0.0` and `mysql-mcp:26.10.0-1.0.0`, published from each release tag next to the moving `:26.10` and `:26.10.0`.
+
 ## [1.0.0-rc.2] - 2026-12-02
 
 - **`mcp_http.mask_columns` applies to `run_query` results only**, as mysql-mcp-server's `MYSQL_MCP_MASK_COLUMNS` does. It also masked the catalog tools' results, so a pattern such as `name` or `type` hid table and column names (and `TABLE_NAME`, `COLUMN_TYPE`, ...) in `list_tables`, `describe_table` and the other catalog tools.

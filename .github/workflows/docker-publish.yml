@@ -123,6 +123,31 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      # <mysql-version> and <mysql-release> move with each release; on a release tag,
+      # <mysql-version>-<components version> and <mysql-release>-<components version> (e.g.
+      # 26.10-1.0.0, from tag v1.0.0) pin one release of the components.
+      - name: Image tags
+        id: tags
+        env:
+          OWNER: ${{ github.repository_owner }}
+          MYSQL_VERSION: ${{ matrix.mysql-version }}
+          MYSQL_RELEASE: ${{ matrix.mysql-release }}
+        run: |
+          base="ghcr.io/${OWNER}/mysql-mcp"
+          tags="${base}:${MYSQL_VERSION}"$'\n'"${base}:${MYSQL_RELEASE}"
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            version="${GITHUB_REF_NAME#v}"
+            # A Docker tag allows only A-Z a-z 0-9 _ . - (no "+" of semver build metadata): such a
+            # version gets no pinned tags, rather than failing the whole publish.
+            if [[ "$version" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]]; then
+              tags+=$'\n'"${base}:${MYSQL_VERSION}-${version}"$'\n'"${base}:${MYSQL_RELEASE}-${version}"
+            else
+              echo "::warning::release tag $GITHUB_REF_NAME is not a valid image tag suffix; publishing only the moving tags"
+            fi
+          fi
+          printf '%s\n' "$tags"
+          { echo 'list<<EOF'; printf '%s\n' "$tags"; echo EOF; } >>"$GITHUB_OUTPUT"
+
       - name: Build and push
         uses: docker/build-push-action@v5
         with:
@@ -130,8 +155,6 @@ jobs:
           file: docker/mysql-mcp/Dockerfile
           platforms: linux/amd64,linux/arm64
           push: ${{ env.PUSH == 'true' }}
-          tags: |
-            ghcr.io/${{ github.repository_owner }}/mysql-mcp:${{ matrix.mysql-version }}
-            ghcr.io/${{ github.repository_owner }}/mysql-mcp:${{ matrix.mysql-release }}
+          tags: ${{ steps.tags.outputs.list }}
           build-args: |
             MYSQL_VERSION=${{ matrix.mysql-release }}

@@ -33,7 +33,7 @@ The guard requires `component_reference_cache` (loaded by the server at startup 
 
 ### Docker images (mysql-mcp)
 
-`ghcr.io/askdba/mysql-mcp:<8.4|9.7|26.10>` (amd64, arm64; also tagged with the exact release, such as `8.4.13`) is the official `mysql` image of the release the component was built for, with `component_mcp_guard` and the `mysql_mcp` SQL tool pack, and on 26.10 `component_mcp`, the MCP endpoint (off unless `MYSQL_MCP_HTTP_TOKEN` is set). On first start, with an empty data directory, it installs both, grants `MCP_ADMIN` to the root accounts, and reads these settings:
+`ghcr.io/askdba/mysql-mcp:<8.4|9.7|26.10>` (amd64, arm64; also tagged with the exact release, such as `8.4.13`, and, to pin one release of the components, with both plus its version, such as `26.10-1.0.0`) is the official `mysql` image of the release the component was built for, with `component_mcp_guard` and the `mysql_mcp` SQL tool pack, and on 26.10 `component_mcp`, the MCP endpoint (off unless `MYSQL_MCP_HTTP_TOKEN` is set). On first start, with an empty data directory, it installs both, grants `MCP_ADMIN` to the root accounts, and reads these settings:
 
 | Variable | Effect |
 |---|---|
