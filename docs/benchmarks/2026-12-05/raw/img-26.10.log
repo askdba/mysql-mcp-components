@@ -1,0 +1,54 @@
+== ghcr.io/askdba/mysql-mcp:26.10
+   server: 26.10.0
+  PASS  init script ran without errors
+  PASS  no init errors
+  PASS  component_mcp_guard installed
+  PASS  mysql_mcp tool pack installed
+  PASS  root has MCP_ADMIN
+  PASS  settings persisted
+  PASS  MCP account grants
+  PASS  MCP account reads its database
+  PASS  MCP account uses the tool pack
+  PASS  MCP account gets the time limit
+  PASS  guard applies to the MCP account
+  PASS  root can change mcp.* settings
+  PASS  after restart: guard loaded, settings kept
+  PASS  after restart: setup not run again
+  PASS  healthy once setup is done
+  PASS  health probes do not lock root
+  PASS  health check reads the port from an option file
+  PASS  plain: component and tool pack
+  PASS  plain: default settings
+  PASS  plain: no MCP account
+  PASS  initialized volume starts with settings the first-start checks would refuse
+  PASS  MYSQL_MCP_USER = MYSQL_USER is refused at start
+  PASS  MYSQL_MCP_USER = MYSQL_USER: nothing initialized
+  PASS  MYSQL_MCP_USER = the user in MYSQL_USER_FILE is refused at start
+  PASS  MYSQL_MCP_USER = the user in MYSQL_USER_FILE: nothing initialized
+  PASS  MYSQL_USER with a backslash is refused at start
+  PASS  MYSQL_USER with a backslash: nothing initialized
+  PASS  MYSQL_USER with surrounding spaces is refused at start
+  PASS  MYSQL_USER with surrounding spaces: nothing initialized
+  PASS  MYSQL_MCP_USER that is not a plain name is refused at start
+  PASS  MYSQL_MCP_USER that is not a plain name: nothing initialized
+  PASS  health check follows --port
+  PASS  NO_BACKSLASH_ESCAPES: MCP account logs in with its password
+  PASS  NO_BACKSLASH_ESCAPES: settings keep the backslash
+  PASS  endpoint: component_mcp installed
+  PASS  endpoint: only the token's SHA-256 is stored
+  PASS  endpoint: settings persisted
+  PASS  endpoint: an HTTPS call runs as MYSQL_MCP_USER
+  PASS  endpoint: a wrong token gets 401
+  PASS  endpoint: reachable from another container
+  PASS  endpoint: no plain HTTP on the TLS port
+  PASS  endpoint: serves again after a restart
+  PASS  endpoint: setup not run again
+  PASS  a short MYSQL_MCP_HTTP_TOKEN is refused at start
+  PASS  a short MYSQL_MCP_HTTP_TOKEN: nothing initialized
+  PASS  MYSQL_MCP_HTTP_TOKEN without MYSQL_MCP_USER is refused at start
+  PASS  MYSQL_MCP_HTTP_TOKEN without MYSQL_MCP_USER: nothing initialized
+  PASS  a certificate file that does not exist is refused at start
+  PASS  a certificate file that does not exist: nothing initialized
+  PASS  a certificate path that is a directory is refused at start
+  PASS  a certificate path that is a directory: nothing initialized
+== ghcr.io/askdba/mysql-mcp:26.10: 51 passed, 0 failed

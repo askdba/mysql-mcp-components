@@ -1,0 +1,15 @@
+mysql-mcp-server v1.9.0-rc.3 (release binary, linux arm64, checksum verified), scripts/smoke-mcp-http.sh:
+  8.0 rc=0 == 8.0 (8.0.46): 50 passed, 0 failed
+  8.4 rc=0 == 8.4 (8.4.13): 50 passed, 0 failed
+  9.7 rc=0 == 9.7 (9.7.4): 50 passed, 0 failed
+  26.10 rc=0 == 26.10 (26.10.0): 50 passed, 0 failed
+  mariadb:11.4 rc=0 == mariadb:11.4 (11.4.13-MariaDB-ubu2404): 50 passed, 0 failed
+  mariadb:12.3 rc=0 == mariadb:12.3 (12.3.3-MariaDB-ubu2404): 50 passed, 0 failed
+  ghcr.io/askdba/mysql-mcp:26.10 rc=0 == ghcr.io/askdba/mysql-mcp:26.10 (26.10.0): 50 passed, 0 failed
+
+mysql-mcp images (published, v1.0.0-rc.2), scripts/test-mysql-mcp-image.sh:
+  8.4 rc=1 == ghcr.io/askdba/mysql-mcp:8.4: 31 passed, 2 failed
+  9.7 rc=0 == ghcr.io/askdba/mysql-mcp:9.7: 36 passed, 0 failed
+  26.10 rc=0 == ghcr.io/askdba/mysql-mcp:26.10: 51 passed, 0 failed
+  8.4 rerun 1: == ghcr.io/askdba/mysql-mcp:8.4: 36 passed, 0 failed
+  8.4 rerun 2: == ghcr.io/askdba/mysql-mcp:8.4: 36 passed, 0 failed
