@@ -1,0 +1,60 @@
+== mariadb:11.4: starting mariadb:11.4
+   server version: 11.4.13-MariaDB-ubu2404
+== 1. REST API mode (regression)
+  PASS  REST GET /health
+  PASS  REST GET /api
+  PASS  REST GET /api/ping
+  PASS  REST GET /api/databases
+  PASS  REST GET /api/server-info
+  PASS  REST /api/databases lists testdb
+  PASS  REST /api/query runs SELECT
+  PASS  REST graceful shutdown (0.1s)
+== 2. stdio MCP (regression)
+  PASS  stdio tools/list
+  PASS  stdio run_query returns rows
+== 3. MCP Streamable HTTP, loopback, no token
+  PASS  initialize returns Mcp-Session-Id
+  PASS  HTTP tools/list == stdio tools/list
+  PASS  list_databases
+  PASS  describe_table users
+  PASS  run_query SELECT
+  PASS  run_query rejects DELETE
+  PASS  run_query rejects multi-statement
+  PASS  list_connections
+  PASS  GET /health
+  PASS  GET /api/metrics/tokens
+  PASS  DNS-rebinding Host rejected on /health
+  PASS  DNS-rebinding Host rejected
+  PASS  cross-origin POST rejected
+  PASS  sub-path /mcp/x not routed
+  PASS  slow body: 400 and connection closed after 30.0s (limit 30s)
+  PASS  shutdown with open stream in 5.4s (grace 5s)
+== 4. Remote bind: token + TLS + CORS
+  PASS  HTTPS without token -> 401
+  PASS  HTTPS wrong token -> 401
+  PASS  HTTPS + token: run_query
+  PASS  plain HTTP to TLS port rejected
+  PASS  CORS preflight (allowed origin, before auth) -> 204
+  PASS  CORS allow-origin header
+  PASS  CORS allows Mcp-Method (protocol 2026-07-28)
+  PASS  /api/metrics/tokens needs token
+== 5. Unsafe configurations refused at startup
+  PASS  refuses: remote bind without token
+  PASS  refuses: remote bind without TLS
+  PASS  refuses: REST + HTTP transport
+  PASS  refuses: path /health
+  PASS  refuses: bind with port
+  PASS  refuses: proxy allowed hosts without token
+  PASS  refuses: unknown transport
+  PASS  --validate-config catches remote bind without token
+== 6. Stateless mode
+  PASS  stateless tools/call without initialize
+  PASS  stateless add_connection refused
+== 7. add_connection is scoped to the session
+  PASS  session 1 add_connection extra
+  PASS  session 1 sees extra as active
+  PASS  session 2 cannot see extra
+  PASS  session 2 cannot use_connection extra
+  PASS  session 2 may reuse the name
+  PASS  ending session 1 closes its connection
+== mariadb:11.4 (11.4.13-MariaDB-ubu2404): 50 passed, 0 failed
