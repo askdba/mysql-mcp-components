@@ -169,8 +169,8 @@ overhead() { # pair workload column
 	local off on
 	off=$(awk -v p="$1" -v w="$2" -v c="$3" '$1 == p && $2 == w && $3 == "off" { print $c }' "$RES" | median)
 	on=$(awk -v p="$1" -v w="$2" -v c="$3" '$1 == p && $2 == w && $3 == "on" { print $c }' "$RES" | median)
-	if [ "$3" = 4 ]; then awk -v a="$off" -v b="$on" 'BEGIN { printf "%+.17g", (a / b - 1) * 100 }'
-	else awk -v a="$off" -v b="$on" 'BEGIN { printf "%+.17g", (b / a - 1) * 100 }'; fi
+	if [ "$3" = 4 ]; then awk -v a="$off" -v b="$on" 'BEGIN { printf "%+.17g", (a - b) * 100 / b }'
+	else awk -v a="$off" -v b="$on" 'BEGIN { printf "%+.17g", (b - a) * 100 / a }'; fi
 }
 
 RES=$(mktemp)
