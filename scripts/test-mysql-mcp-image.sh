@@ -6,6 +6,7 @@
 #
 # Usage: scripts/test-mysql-mcp-image.sh <image>
 #   e.g. scripts/test-mysql-mcp-image.sh mysql-mcp-smoke:9.7
+#   READY_TIMEOUT=<seconds> (default 240): how long a container may take to accept connections.
 # Requires Docker. bash 3.2+.
 set -u
 
@@ -29,12 +30,25 @@ expect() {
 # PORT: the server's port (default 3306).
 as() { docker exec -i "$1" mysql -h127.0.0.1 -P"${PORT:-3306}" -u"$2" -p"$3" -N --batch -e "$4" 2>&1 | grep -v "Using a password"; }
 health() { docker exec "$1" /usr/local/bin/mysql-mcp-healthcheck >/dev/null 2>&1; echo "rc=$?"; }
+READY_TIMEOUT=${READY_TIMEOUT:-240}
+case $READY_TIMEOUT in '' | *[!0-9]* | 0*) echo "READY_TIMEOUT must be a positive number of seconds" >&2; exit 1 ;; esac
 wait_ready() {
-	for _ in $(seq 1 120); do
+	local end=$((SECONDS + READY_TIMEOUT))
+	while [ "$SECONDS" -lt "$end" ]; do
 		docker exec "$1" mysql -h127.0.0.1 -P"${PORT:-3306}" -uroot -p"$2" -e 'select 1' >/dev/null 2>&1 && return 0
+		# A container that has stopped will not become ready: report it now, not at the timeout.
+		[ "$(docker inspect -f '{{.State.Running}}' "$1" 2>/dev/null)" = true ] || return 1
 		sleep 2
 	done
 	return 1
+}
+# not_ready CONTAINER: why a container did not become ready, for a FAIL line: its state, exit
+# code and the end of its log (the log is kept in the output, as the container is removed).
+not_ready() {
+	local state
+	state=$(docker inspect -f '{{.State.Status}}, exit code {{.State.ExitCode}}' "$1" 2>/dev/null || echo "no such container")
+	printf 'not ready (waited up to %ss; container %s); last log lines:\n%s' "$READY_TIMEOUT" "$state" \
+		"$(docker logs --tail 15 "$1" 2>&1 | sed 's/^/        /')"
 }
 
 echo "== $IMAGE"
@@ -42,7 +56,7 @@ echo "== $IMAGE"
 docker run -d --name "$CNAME" -e MYSQL_ROOT_PASSWORD=testpass -e MYSQL_DATABASE=app_db \
 	-e MYSQL_MCP_USER=mcp -e "MYSQL_MCP_PASSWORD=it's\"a\\pass" \
 	-e MYSQL_MCP_ALLOWED_SCHEMAS=app_db -e MYSQL_MCP_MAX_EXECUTION_TIME_MS=5000 "$IMAGE" >/dev/null || exit 1
-wait_ready "$CNAME" testpass || { docker logs "$CNAME" 2>&1 | tail -30; echo "server did not start"; exit 1; }
+wait_ready "$CNAME" testpass || { echo "server did not start: $(not_ready "$CNAME")"; exit 1; }
 root() { as "$CNAME" root testpass "$1"; }
 mcp() { as "$CNAME" mcp "it's\"a\\pass" "$1"; }
 echo "   server: $(root 'select version()')"
@@ -85,19 +99,26 @@ if wait_ready "$CNAME_PLAIN" testpass; then
 	expect "plain: component and tool pack" "$(as "$CNAME_PLAIN" root testpass "SELECT COUNT(*) FROM mysql.component WHERE component_urn LIKE '%mcp_guard'; CALL mysql_mcp.version()" | tr '\n' ' ')" "^1 [0-9]+\.[0-9]+\.[0-9]+ $"
 	expect "plain: default settings" "$(as "$CNAME_PLAIN" root testpass "SELECT CONCAT_WS(',', @@mcp.enabled, @@mcp.read_only, IFNULL(@@mcp.allowed_schemas, ''))")" "^1,1,$"
 	expect "plain: no MCP account" "$(as "$CNAME_PLAIN" root testpass "SELECT COUNT(*) FROM mysql.user WHERE user = 'mcp'")" "^0$"
+	PLAIN_READY=1
 else
-	bad "plain container" "did not start"
+	bad "plain container" "$(not_ready "$CNAME_PLAIN")"
+	PLAIN_READY=0
 fi
 unset PORT
 # The MYSQL_MCP_* checks apply only before initialization: an initialized volume starts with
 # settings the checks would refuse (an earlier image accepted more names).
 docker stop "$CNAME_PLAIN" >/dev/null
-docker run -d --name "$CNAME_PLAIN-2" --volumes-from "$CNAME_PLAIN" -e MYSQL_ROOT_PASSWORD=testpass \
-	-e "MYSQL_MCP_USER=mcp account" -e MYSQL_MCP_PASSWORD=x "$IMAGE" >/dev/null
-if wait_ready "$CNAME_PLAIN-2" testpass; then
-	ok "initialized volume starts with settings the first-start checks would refuse"
+if [ "$PLAIN_READY" = 0 ]; then
+	# Its volume was never initialized, so this check cannot run (it would fail the first-start checks).
+	bad "initialized volume starts with settings the first-start checks would refuse" "not run: needs the plain container's initialized volume"
 else
-	bad "initialized volume starts with settings the first-start checks would refuse" "$(docker logs "$CNAME_PLAIN-2" 2>&1 | grep -i error | head -2)"
+	docker run -d --name "$CNAME_PLAIN-2" --volumes-from "$CNAME_PLAIN" -e MYSQL_ROOT_PASSWORD=testpass \
+		-e "MYSQL_MCP_USER=mcp account" -e MYSQL_MCP_PASSWORD=x "$IMAGE" >/dev/null
+	if wait_ready "$CNAME_PLAIN-2" testpass; then
+		ok "initialized volume starts with settings the first-start checks would refuse"
+	else
+		bad "initialized volume starts with settings the first-start checks would refuse" "$(not_ready "$CNAME_PLAIN-2")"
+	fi
 fi
 docker rm -f -v "$CNAME_PLAIN-2" "$CNAME_PLAIN" >/dev/null 2>&1
 
@@ -149,7 +170,7 @@ if wait_ready "$CNAME_PLAIN" testpass; then
 	expect "NO_BACKSLASH_ESCAPES: MCP account logs in with its password" "$(as "$CNAME_PLAIN" mcp 'a\b'"'"'c' "SELECT CURRENT_USER()")" "^mcp@%$"
 	expect "NO_BACKSLASH_ESCAPES: settings keep the backslash" "$(as "$CNAME_PLAIN" root testpass "SELECT @@mcp.allowed_schemas")" '^x\\?\\y$'
 else
-	bad "NO_BACKSLASH_ESCAPES container" "did not start"
+	bad "NO_BACKSLASH_ESCAPES container" "$(not_ready "$CNAME_PLAIN")"
 fi
 unset PORT
 docker rm -f -v "$CNAME_PLAIN" >/dev/null 2>&1
@@ -180,7 +201,7 @@ if docker run --rm --entrypoint test "$IMAGE" -f /usr/lib64/mysql/plugin/compone
 		expect "endpoint: serves again after a restart" "$(https_call "$LOCAL" "$TOKEN" "--network container:$CNAME_HTTP" | tail -1)" "^200$"
 		expect "endpoint: setup not run again" "$(docker logs "$CNAME_HTTP" 2>&1 | grep -c 'installing component_mcp (MCP endpoint)')" "^1$"
 	else
-		bad "endpoint container" "did not start: $(docker logs "$CNAME_HTTP" 2>&1 | grep -i error | head -3)"
+		bad "endpoint container" "$(not_ready "$CNAME_HTTP")"
 	fi
 	docker rm -f -v "$CNAME_HTTP" >/dev/null 2>&1
 	docker run -d --name "$CNAME_PLAIN" -e MYSQL_ROOT_PASSWORD=testpass -e MYSQL_MCP_USER=mcp -e MYSQL_MCP_PASSWORD=x \
