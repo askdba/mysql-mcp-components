@@ -15,6 +15,7 @@
 #   WORKLOADS="oltp_point_select" limits the sysbench workloads (default: point select, read/write).
 #   INSTR_BUDGET=<percent> (default 3): the largest median instructions-per-transaction overhead
 #   that passes.
+#   WARMUP=<seconds> (default 10): the discarded warm-up before each measured run.
 # The artifact dir holds component_mcp_guard.so for that release. Requires Docker. The servers get
 # CPUs 0-7 (one loaded at a time) and sysbench CPUs 8-15 when the host has 16 or more.
 #
@@ -45,6 +46,8 @@ for n in "$PAIRS" "$ROUNDS" "$SECS" "$THREADS"; do
 	case $n in '' | *[!0-9]* | 0*) echo "pairs, rounds, seconds and threads must be positive integers" >&2; exit 2 ;; esac
 done
 INSTR_BUDGET=${INSTR_BUDGET:-3}
+WARMUP=${WARMUP:-10}
+case $WARMUP in '' | *[!0-9]* | 0*) echo "WARMUP must be a positive number of seconds" >&2; exit 2 ;; esac
 awk -v b="$INSTR_BUDGET" 'BEGIN { exit !(b ~ /^[0-9]+([.][0-9]+)?$/ && b > 0) }' ||
 	{ echo "INSTR_BUDGET must be a positive percentage, such as 3 or 2.5" >&2; exit 2; }
 P=mcp-guard-bench-$$
@@ -111,14 +114,44 @@ start_pair() {
 	sql on "INSTALL COMPONENT 'file://component_mcp_guard'"
 	[ "$(sql on "SELECT COUNT(*) FROM mysql.component WHERE component_urn = 'file://component_mcp_guard'")" = 1 ] || return 1
 	[ "$(sql off "SELECT COUNT(*) FROM mysql.component")" = 0 ] || return 1
-	for m in off on; do sb "$m" oltp_read_write prepare >/dev/null || return 1; done
+	for m in off on; do sb "$m" oltp_read_write prepare >/dev/null && settle "$m" || return 1; done
 }
 
-# run MODE WORKLOAD: a discarded 10 s warm-up (sysbench 1.0 has no --warmup-time), then prints
+# Every measured run starts from the same state. A workload that writes changes the data (and
+# leaves dirty pages and undo to purge), so the next run would start from a different state:
+# on 2026-12-05 read/write TPS moved by up to 8 times within a pair. Before each run of such a
+# workload the tables are loaded again, and after every load the server settles: its dirty
+# pages are flushed and purge has caught up, so neither competes with the run.
+writes() { case $1 in oltp_point_select | oltp_read_only | select_random_*) return 1 ;; *) return 0 ;; esac; }
+reload() { # MODE
+	sb "$1" oltp_read_write cleanup >/dev/null 2>&1 &&
+		sb "$1" oltp_read_write prepare >/dev/null 2>&1 && settle "$1"
+}
+# settle MODE: flush dirty pages and wait for purge (at most 120 s; a server that does not
+# settle by then is measured anyway, with a warning).
+settle() {
+	local m=$1 pct dirty hist
+	pct=$(sql "$m" 'SELECT @@innodb_max_dirty_pages_pct')
+	sql "$m" 'SET GLOBAL innodb_max_dirty_pages_pct = 0' >/dev/null
+	for _ in $(seq 1 120); do
+		dirty=$(sql "$m" "SELECT variable_value FROM performance_schema.global_status WHERE variable_name = 'Innodb_buffer_pool_pages_dirty'")
+		hist=$(sql "$m" "SELECT count FROM information_schema.innodb_metrics WHERE name = 'trx_rseg_history_len'")
+		[ "${dirty:-1}" -le 64 ] 2>/dev/null && [ "${hist:-1}" -le 1000 ] 2>/dev/null && break
+		sleep 1
+	done
+	sql "$m" "SET GLOBAL innodb_max_dirty_pages_pct = $pct" >/dev/null
+	[ "${dirty:-1}" -le 64 ] 2>/dev/null && [ "${hist:-1}" -le 1000 ] 2>/dev/null ||
+		echo "server $m did not settle in 120 s ($dirty dirty pages, history length $hist): measured anyway" >&2
+	return 0
+}
+
+# run MODE WORKLOAD: for a workload that writes, fresh tables; then a discarded warm-up of WARMUP
+# seconds (sysbench 1.0 has no --warmup-time), then prints
 # "tps avg_ms p99_ms cpu_us_per_txn instructions_per_txn" (0 without perf) of one measured run. Fails if the run produced no result.
 run() {
 	local m=$1 w=$2 out cpu0 cpu1
-	sb "$m" --threads="$THREADS" --time=10 "$w" run >/dev/null 2>&1
+	if writes "$w"; then reload "$m" || { echo "cannot reload the tables for $w on $m" >&2; return 1; }; fi
+	sb "$m" --threads="$THREADS" --time="$WARMUP" "$w" run >/dev/null 2>&1
 	local perf_out instr=0 perf_job=""
 	perf_out=$(mktemp)
 	cpu0=$(server_cpu_usec "$m")
