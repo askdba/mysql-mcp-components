@@ -58,7 +58,13 @@ if [ "$(nproc)" -ge 16 ]; then SRV_CPUS=(--cpuset-cpus=0-7); SB_CPUS=(--cpuset-c
 printf 'FROM debian:12-slim\nRUN apt-get update -qq && apt-get install -y -qq sysbench >/dev/null && rm -rf /var/lib/apt/lists/*\n' |
 	docker build -q -t "$SB_IMAGE" - >/dev/null 2>&1 || { echo "cannot build the sysbench image" >&2; exit 2; }
 
-sql() { docker exec -i "$P-$1" mysql -uroot -pp -N -e "$2" 2>&1 | grep -v "Using a password"; }
+# sql MODE STATEMENTS: prints the result (without the password warning); returns mysql's status.
+sql() {
+	local out rc
+	out=$(docker exec -i "$P-$1" mysql -uroot -pp -N -e "$2" 2>&1); rc=$?
+	[ -z "$out" ] || printf '%s\n' "$out" | grep -v "Using a password"
+	return "$rc"
+}
 # sb MODE ARGS...: sysbench against the server of MODE (off|on) through its Unix socket.
 sb() { local m=$1; shift; docker run --rm "${SB_CPUS[@]}" -v "$P-$m-sock:/var/run/mysqld" "$SB_IMAGE" sysbench \
 	--db-driver=mysql --mysql-socket=/var/run/mysqld/mysqld.sock --mysql-user=sbtest --mysql-password=sbpass \
@@ -128,20 +134,30 @@ reload() { # MODE
 		sb "$1" oltp_read_write prepare >/dev/null 2>&1 && settle "$1"
 }
 # settle MODE: flush dirty pages and wait for purge (at most 120 s; a server that does not
-# settle by then is measured anyway, with a warning).
+# settle by then is measured anyway, with a warning). Setting innodb_max_dirty_pages_pct to 0 also
+# lowers innodb_max_dirty_pages_pct_lwm to 0, so both are restored, the maximum first, and
+# checked: fails (the run stops) if they cannot be read or restored.
 settle() {
-	local m=$1 pct dirty hist
-	pct=$(sql "$m" 'SELECT @@innodb_max_dirty_pages_pct')
-	sql "$m" 'SET GLOBAL innodb_max_dirty_pages_pct = 0' >/dev/null
+	local m=$1 saved pct lwm dirty hist settled=0
+	saved=$(sql "$m" 'SELECT @@innodb_max_dirty_pages_pct, @@innodb_max_dirty_pages_pct_lwm') || saved=
+	read -r pct lwm <<<"$saved"
+	if ! [[ ${pct:-} =~ ^[0-9]+(\.[0-9]+)?$ && ${lwm:-} =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+		echo "cannot read the dirty-page settings of server $m: '$saved'" >&2
+		return 1
+	fi
+	sql "$m" 'SET GLOBAL innodb_max_dirty_pages_pct = 0' >/dev/null || { echo "cannot start flushing on server $m" >&2; return 1; }
 	for _ in $(seq 1 120); do
-		dirty=$(sql "$m" "SELECT variable_value FROM performance_schema.global_status WHERE variable_name = 'Innodb_buffer_pool_pages_dirty'")
-		hist=$(sql "$m" "SELECT count FROM information_schema.innodb_metrics WHERE name = 'trx_rseg_history_len'")
-		[ "${dirty:-1}" -le 64 ] 2>/dev/null && [ "${hist:-1}" -le 1000 ] 2>/dev/null && break
+		dirty=$(sql "$m" "SELECT variable_value FROM performance_schema.global_status WHERE variable_name = 'Innodb_buffer_pool_pages_dirty'") || dirty=
+		hist=$(sql "$m" "SELECT count FROM information_schema.innodb_metrics WHERE name = 'trx_rseg_history_len'") || hist=
+		if [[ $dirty =~ ^[0-9]+$ && $hist =~ ^[0-9]+$ ]] && [ "$dirty" -le 64 ] && [ "$hist" -le 1000 ]; then settled=1; break; fi
 		sleep 1
 	done
-	sql "$m" "SET GLOBAL innodb_max_dirty_pages_pct = $pct" >/dev/null
-	[ "${dirty:-1}" -le 64 ] 2>/dev/null && [ "${hist:-1}" -le 1000 ] 2>/dev/null ||
-		echo "server $m did not settle in 120 s ($dirty dirty pages, history length $hist): measured anyway" >&2
+	if ! sql "$m" "SET GLOBAL innodb_max_dirty_pages_pct = $pct; SET GLOBAL innodb_max_dirty_pages_pct_lwm = $lwm" >/dev/null ||
+		[ "$(sql "$m" 'SELECT @@innodb_max_dirty_pages_pct, @@innodb_max_dirty_pages_pct_lwm' | tr '\t' ' ')" != "$pct $lwm" ]; then
+		echo "cannot restore the dirty-page settings of server $m ($pct, $lwm)" >&2
+		return 1
+	fi
+	[ "$settled" = 1 ] || echo "server $m did not settle in 120 s ($dirty dirty pages, history length $hist): measured anyway" >&2
 	return 0
 }
 
