@@ -13,6 +13,8 @@
 # Usage: scripts/bench-mcp-guard.sh <mysql-image> <artifact-dir> [pairs] [rounds] [seconds] [threads]
 #   e.g. scripts/bench-mcp-guard.sh mysql:26.10.0 dist/mcp-26.10.0 5 2 30 8
 #   WORKLOADS="oltp_point_select" limits the sysbench workloads (default: point select, read/write).
+#   INSTR_BUDGET=<percent> (default 3): the largest median instructions-per-transaction overhead
+#   that passes.
 # The artifact dir holds component_mcp_guard.so for that release. Requires Docker. The servers get
 # CPUs 0-7 (one loaded at a time) and sysbench CPUs 8-15 when the host has 16 or more.
 #
@@ -23,23 +25,35 @@
 # clock and neighbour load, so it shows small per-statement costs that timing hides on a
 # shared host). p99 comes from sysbench's latency histogram: its printed
 # percentile has two decimals, too coarse for sub-millisecond latencies, and histogram buckets
-# are about 1.8% apart, so one run's p99 moves in steps of that size. A p99 change below that is
-# reported as not resolvable: this script cannot decide the 1% criterion, only show whether p99
-# moved by a bucket or more (exit 1) or not (exit 0).
+# are about 1.8% apart, so one run's p99 moves in steps of that size.
+#
+# Exit status: the gate is the median instructions-per-transaction overhead, the one metric
+# stable enough on a shared host (TPS, latency and CPU time vary from run to run by more than
+# the effect; they are reported, not gated). 0: at most INSTR_BUDGET on every workload;
+# 1: above it on a workload; 2: the benchmark could not run (bad arguments, setup or a failed
+# run); 3: no instruction counts (`sudo -n perf` does not work), so nothing was gated.
+# RFC 0001 §10 accepted about 2.3% on point select and about 1% on read/write.
 set -u
-IMAGE=${1:?mysql image}; ART=${2:?artifact dir}
+if [ $# -lt 2 ]; then
+	echo "usage: $0 <mysql-image> <artifact-dir> [pairs] [rounds] [seconds] [threads]" >&2
+	exit 2
+fi
+IMAGE=$1; ART=$2
 PAIRS=${3:-5}; ROUNDS=${4:-2}; SECS=${5:-30}; THREADS=${6:-8}
 WORKLOADS=${WORKLOADS:-"oltp_point_select oltp_read_write"}
 for n in "$PAIRS" "$ROUNDS" "$SECS" "$THREADS"; do
-	case $n in '' | *[!0-9]* | 0*) echo "pairs, rounds, seconds and threads must be positive integers" >&2; exit 1 ;; esac
+	case $n in '' | *[!0-9]* | 0*) echo "pairs, rounds, seconds and threads must be positive integers" >&2; exit 2 ;; esac
 done
+INSTR_BUDGET=${INSTR_BUDGET:-3}
+awk -v b="$INSTR_BUDGET" 'BEGIN { exit !(b ~ /^[0-9]+([.][0-9]+)?$/ && b > 0) }' ||
+	{ echo "INSTR_BUDGET must be a positive percentage, such as 3 or 2.5" >&2; exit 2; }
 P=mcp-guard-bench-$$
 SB_IMAGE=mcp-guard-bench-sysbench
 cleanup() { for m in off on; do docker rm -f -v "$P-$m" >/dev/null 2>&1; docker volume rm -f "$P-$m-sock" >/dev/null 2>&1; done; }
 trap 'cleanup; rm -f "${RES:-}"' EXIT
 if [ "$(nproc)" -ge 16 ]; then SRV_CPUS=(--cpuset-cpus=0-7); SB_CPUS=(--cpuset-cpus=8-15); else SRV_CPUS=(); SB_CPUS=(); fi
 printf 'FROM debian:12-slim\nRUN apt-get update -qq && apt-get install -y -qq sysbench >/dev/null && rm -rf /var/lib/apt/lists/*\n' |
-	docker build -q -t "$SB_IMAGE" - >/dev/null 2>&1 || { echo "cannot build the sysbench image" >&2; exit 1; }
+	docker build -q -t "$SB_IMAGE" - >/dev/null 2>&1 || { echo "cannot build the sysbench image" >&2; exit 2; }
 
 sql() { docker exec -i "$P-$1" mysql -uroot -pp -N -e "$2" 2>&1 | grep -v "Using a password"; }
 # sb MODE ARGS...: sysbench against the server of MODE (off|on) through its Unix socket.
@@ -72,7 +86,10 @@ perf_probe() {
 	rm -f "$out"
 	return "$ok"
 }
-if perf_probe; then PERF=1; else PERF=0; fi
+if perf_probe; then PERF=1; else
+	PERF=0
+	echo "== sudo -n perf does not work: no instruction counts, so the result is not gated (exit 3)" >&2
+fi
 server_cpu_usec() { docker exec "$P-$1" awk '/^usage_usec/ { print $2 }' /sys/fs/cgroup/cpu.stat; }
 
 # start_pair: two fresh servers with the same data, the guard installed on "on".
@@ -144,21 +161,22 @@ run() {
 		if (!(f[1] > 0 && f[2] > 0 && f[3] > 0 && d > 0)) exit 1
 		printf "%s %s %s %.3f %.0f\n", f[1], f[2], f[3], d / (f[1] * t), i / (f[1] * t) }' || { echo "no result from $w on $m: '$out'" >&2; return 1; }
 }
-median() { sort -g | awk '{ a[NR] = $1 } END { if (NR == 0) exit 1; printf "%.4f", (NR % 2) ? a[(NR + 1) / 2] : (a[NR / 2] + a[NR / 2 + 1]) / 2 }'; }
+median() { sort -g | awk '{ a[NR] = $1 } END { if (NR == 0) exit 1; printf "%.17g", (NR % 2) ? a[(NR + 1) / 2] : (a[NR / 2] + a[NR / 2 + 1]) / 2 }'; }
 # overhead PCT: the guard's overhead in % for a metric (column) of a workload in a pair; TPS
-# counts a drop, the others an increase.
+# counts a drop, the others an increase. At full precision (%.17g): only the display rounds, so the
+# budget check sees the measured value.
 overhead() { # pair workload column
 	local off on
 	off=$(awk -v p="$1" -v w="$2" -v c="$3" '$1 == p && $2 == w && $3 == "off" { print $c }' "$RES" | median)
 	on=$(awk -v p="$1" -v w="$2" -v c="$3" '$1 == p && $2 == w && $3 == "on" { print $c }' "$RES" | median)
-	if [ "$3" = 4 ]; then awk -v a="$off" -v b="$on" 'BEGIN { printf "%+.2f", (a / b - 1) * 100 }'
-	else awk -v a="$off" -v b="$on" 'BEGIN { printf "%+.2f", (b / a - 1) * 100 }'; fi
+	if [ "$3" = 4 ]; then awk -v a="$off" -v b="$on" 'BEGIN { printf "%+.17g", (a - b) * 100 / b }'
+	else awk -v a="$off" -v b="$on" 'BEGIN { printf "%+.17g", (b - a) * 100 / a }'; fi
 }
 
 RES=$(mktemp)
 echo "== $IMAGE: $PAIRS fresh server pairs x $ROUNDS ABBA rounds, ${SECS}s runs, $THREADS threads, $(sb off --version 2>/dev/null | head -1 || true)"
 for pair in $(seq 1 "$PAIRS"); do
-	start_pair || { echo "cannot start server pair $pair" >&2; exit 1; }
+	start_pair || { echo "cannot start server pair $pair" >&2; exit 2; }
 	for w in $WORKLOADS; do
 		for r in $(seq 1 "$ROUNDS"); do
 			if [ $((r % 2)) = 1 ]; then order="off on"; else order="on off"; fi
@@ -172,7 +190,6 @@ for pair in $(seq 1 "$PAIRS"); do
 	done
 done
 echo "== guard overhead per pair (median of its runs), then the median over pairs"
-P99_RESOLUTION=1.8
 above=0
 for w in $WORKLOADS; do
 	cols="4 5 6 7"; [ "$PERF" = 1 ] && cols="$cols 8"
@@ -180,13 +197,15 @@ for w in $WORKLOADS; do
 		name=$(case $col in 4) echo tps ;; 5) echo "avg latency" ;; 6) echo "p99 latency" ;; 7) echo "cpu/txn" ;; 8) echo "instr/txn" ;; esac)
 		per=""; for pair in $(seq 1 "$PAIRS"); do per="$per $(overhead "$pair" "$w" "$col")"; done
 		med=$(printf '%s\n' $per | median)
-		printf '  %-18s %-12s pairs:%s  median %+.2f%%\n' "$w" "$name" "$(printf ' %s%%' $per)" "$med"
-		if [ "$col" = 6 ] && awk -v p="$med" -v r="$P99_RESOLUTION" 'BEGIN { exit !(p >= r) }'; then above=1; fi
+		printf '  %-18s %-12s pairs:%s  median %+.2f%%\n' "$w" "$name" "$(printf ' %+.2f%%' $per)" "$med"
+		if [ "$col" = 8 ] && awk -v p="$med" -v b="$INSTR_BUDGET" 'BEGIN { exit !(p > b) }'; then
+			above=1
+			echo "  $w: instructions per transaction above the ${INSTR_BUDGET}% budget"
+		fi
 	done
 done
-# sysbench 1.0's histogram buckets are about 1.8% apart: a p99 change smaller than a bucket is
-# not resolved (both modes can fall in the same bucket), so the 1% criterion is never "passed"
-# here; it needs a client that records exact per-query latencies.
-if [ "$above" = 1 ]; then echo "== median p99 overhead at or above the ${P99_RESOLUTION}% histogram resolution on a workload"; exit 1; fi
-echo "== median p99 overhead below the ${P99_RESOLUTION}% histogram resolution: not resolvable to the 1% criterion with sysbench"
+echo "== TPS, latency and CPU time are reported only: on a shared host they vary by more than the effect"
+if [ "$PERF" != 1 ]; then echo "== no instruction counts (sudo -n perf does not work): not gated"; exit 3; fi
+if [ "$above" = 1 ]; then echo "== FAIL: median instructions-per-transaction overhead above ${INSTR_BUDGET}% on a workload"; exit 1; fi
+echo "== PASS: median instructions-per-transaction overhead at most ${INSTR_BUDGET}% on every workload"
 exit 0

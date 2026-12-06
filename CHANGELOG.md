@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 
+- **`scripts/bench-mcp-guard.sh` gates on instructions per transaction.** It exits 1 when the median overhead is above `INSTR_BUDGET` (default 3%) on a workload, and 3 when `sudo -n perf` does not work. It used to exit 1 when the median p99 moved by a histogram bucket (about 1.8%), which noise alone did on a shared host. Setup and argument errors now exit 2.
 - **Image tags with the components' version**, such as `mysql-mcp:26.10-1.0.0` and `mysql-mcp:26.10.0-1.0.0`, published from each release tag next to the moving `:26.10` and `:26.10.0`.
 
 ## [1.0.0-rc.2] - 2026-12-02
