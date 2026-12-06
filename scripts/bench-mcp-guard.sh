@@ -161,16 +161,16 @@ run() {
 		if (!(f[1] > 0 && f[2] > 0 && f[3] > 0 && d > 0)) exit 1
 		printf "%s %s %s %.3f %.0f\n", f[1], f[2], f[3], d / (f[1] * t), i / (f[1] * t) }' || { echo "no result from $w on $m: '$out'" >&2; return 1; }
 }
-median() { sort -g | awk '{ a[NR] = $1 } END { if (NR == 0) exit 1; printf "%.6f", (NR % 2) ? a[(NR + 1) / 2] : (a[NR / 2] + a[NR / 2 + 1]) / 2 }'; }
+median() { sort -g | awk '{ a[NR] = $1 } END { if (NR == 0) exit 1; printf "%.17g", (NR % 2) ? a[(NR + 1) / 2] : (a[NR / 2] + a[NR / 2 + 1]) / 2 }'; }
 # overhead PCT: the guard's overhead in % for a metric (column) of a workload in a pair; TPS
-# counts a drop, the others an increase. Unrounded (6 decimals): only the display rounds, so the
+# counts a drop, the others an increase. At full precision (%.17g): only the display rounds, so the
 # budget check sees the measured value.
 overhead() { # pair workload column
 	local off on
 	off=$(awk -v p="$1" -v w="$2" -v c="$3" '$1 == p && $2 == w && $3 == "off" { print $c }' "$RES" | median)
 	on=$(awk -v p="$1" -v w="$2" -v c="$3" '$1 == p && $2 == w && $3 == "on" { print $c }' "$RES" | median)
-	if [ "$3" = 4 ]; then awk -v a="$off" -v b="$on" 'BEGIN { printf "%+.6f", (a / b - 1) * 100 }'
-	else awk -v a="$off" -v b="$on" 'BEGIN { printf "%+.6f", (b / a - 1) * 100 }'; fi
+	if [ "$3" = 4 ]; then awk -v a="$off" -v b="$on" 'BEGIN { printf "%+.17g", (a / b - 1) * 100 }'
+	else awk -v a="$off" -v b="$on" 'BEGIN { printf "%+.17g", (b / a - 1) * 100 }'; fi
 }
 
 RES=$(mktemp)
