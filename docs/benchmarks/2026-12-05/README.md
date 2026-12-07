@@ -43,6 +43,8 @@ Summary: [smoke.txt](smoke.txt). The full output of every check, including the f
 
 ## Guard overhead on non-MCP traffic
 
+> **Superseded:** the overhead figures below were rerun on 2026-12-07 with an improved method (fresh tables and a settled server before every writing run). See [2026-12-07](../2026-12-07/README.md): +2.21% instructions per point-select transaction, and −0.69% TPS (+0.96% instructions per transaction) on read/write.
+
 **What it measures:** the cost of having `component_mcp_guard` installed for ordinary sessions, meaning accounts without `MCP_USER` (RFC 0001 §10). It does not measure the cost of MCP tool calls.
 
 **Method** (`scripts/bench-mcp-guard.sh mysql:26.10.0 <dir> 5 2 30 8`):
@@ -59,7 +61,7 @@ Raw log: [bench-mcp-guard-26.10.0-arm64.log](bench-mcp-guard-26.10.0-arm64.log).
 | `oltp_read_write` | **+1.30%** (pairs −5.17% to +4.83%) | +2.65% (−4.75% to +4.23%) | not usable (see below) | not usable |
 
 How to read this:
-- **Instructions per transaction** is the stable figure here. Its spread across pairs is small on point select, and it is what RFC 0001 §10 accepted: about 2.3% per point-select transaction and about 1% on read/write (askdba/myvector#277). These results agree with that.
+- **Instructions per transaction** is the stable figure here. Its spread across pairs is small on point select, and RFC 0001 §10 accepted about 2.3% of it per point-select transaction (askdba/myvector#277), which the point-select result agrees with. For read/write the RFC's figure is about 1% in TPS, which this run's TPS is too noisy to check (see below); the 2026-12-07 rerun checks it.
 - **CPU time, TPS and latency** varied by more than the effect being measured on this VM. On read/write, throughput moves by up to 8 times within the same pair, with or without the guard: it falls in pair 1 (667, 547, 365, 338 TPS) and rises in pair 3 (85.9, 401.0, 651.5, 680.3 TPS). The cause was not determined. These figures are reported for completeness only.
 - **The script exited non-zero:** its p99 check fails when the median p99 change reaches the 1.8% histogram resolution on any workload, and the read/write median was +12.33% (pairs −33.43% to +60.47%). Given the run-to-run swings above, this run cannot attribute that change to the guard.
 - Most of the remaining cost is MySQL's own event dispatch to a subscribed component, which a component cannot reduce (RFC 0001 §10).

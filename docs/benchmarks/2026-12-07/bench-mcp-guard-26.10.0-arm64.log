@@ -1,0 +1,55 @@
+== mysql@sha256:7b16ec7caa94ca7e92f4c5ec287de69d2e8738db056ceb629022951a6f6d910b: 5 fresh server pairs x 2 ABBA rounds, 30s runs, 8 threads, sysbench 1.0.20
+  pair 1  oltp_point_select  guard off  tps    89746.5  avg   0.090 ms  p99   0.147 ms  cpu   75.578 us/txn  instr     77768/txn
+  pair 1  oltp_point_select  guard on   tps    84828.7  avg   0.090 ms  p99   0.149 ms  cpu   79.932 us/txn  instr     79601/txn
+  pair 1  oltp_point_select  guard on   tps    84400.4  avg   0.090 ms  p99   0.158 ms  cpu   80.238 us/txn  instr     79635/txn
+  pair 1  oltp_point_select  guard off  tps    89024.8  avg   0.090 ms  p99   0.147 ms  cpu   75.888 us/txn  instr     77867/txn
+  pair 1  oltp_read_write    guard off  tps      600.1  avg  13.330 ms  p99 183.211 ms  cpu 2578.539 us/txn  instr   4465301/txn
+  pair 1  oltp_read_write    guard on   tps      626.6  avg  12.760 ms  p99 153.021 ms  cpu 2667.469 us/txn  instr   4493496/txn
+  pair 1  oltp_read_write    guard on   tps      597.9  avg  13.380 ms  p99 186.540 ms  cpu 2700.387 us/txn  instr   4533471/txn
+  pair 1  oltp_read_write    guard off  tps      620.8  avg  12.880 ms  p99 167.437 ms  cpu 2640.141 us/txn  instr   4444730/txn
+  pair 2  oltp_point_select  guard off  tps    88996.5  avg   0.090 ms  p99   0.155 ms  cpu   75.506 us/txn  instr     77800/txn
+  pair 2  oltp_point_select  guard on   tps    89738.1  avg   0.090 ms  p99   0.139 ms  cpu   75.581 us/txn  instr     79484/txn
+  pair 2  oltp_point_select  guard on   tps    89110.3  avg   0.090 ms  p99   0.144 ms  cpu   76.087 us/txn  instr     79553/txn
+  pair 2  oltp_point_select  guard off  tps    88414.4  avg   0.090 ms  p99   0.139 ms  cpu   76.570 us/txn  instr     77797/txn
+  pair 2  oltp_read_write    guard off  tps      612.2  avg  13.060 ms  p99 153.021 ms  cpu 2622.847 us/txn  instr   4472588/txn
+  pair 2  oltp_read_write    guard on   tps      618.0  avg  12.940 ms  p99 161.514 ms  cpu 2645.743 us/txn  instr   4497102/txn
+  pair 2  oltp_read_write    guard on   tps      619.0  avg  12.920 ms  p99 158.632 ms  cpu 2669.063 us/txn  instr   4500857/txn
+  pair 2  oltp_read_write    guard off  tps      614.1  avg  13.020 ms  p99 167.437 ms  cpu 2636.730 us/txn  instr   4465271/txn
+  pair 3  oltp_point_select  guard off  tps    90775.7  avg   0.090 ms  p99   0.147 ms  cpu   74.565 us/txn  instr     77714/txn
+  pair 3  oltp_point_select  guard on   tps    88170.4  avg   0.090 ms  p99   0.152 ms  cpu   76.456 us/txn  instr     79517/txn
+  pair 3  oltp_point_select  guard on   tps    88481.5  avg   0.090 ms  p99   0.163 ms  cpu   75.844 us/txn  instr     79520/txn
+  pair 3  oltp_point_select  guard off  tps    89401.1  avg   0.090 ms  p99   0.155 ms  cpu   75.462 us/txn  instr     77861/txn
+  pair 3  oltp_read_write    guard off  tps      611.0  avg  13.090 ms  p99 176.731 ms  cpu 2634.962 us/txn  instr   4462180/txn
+  pair 3  oltp_read_write    guard on   tps      620.9  avg  12.880 ms  p99 179.942 ms  cpu 2667.221 us/txn  instr   4548247/txn
+  pair 3  oltp_read_write    guard on   tps      605.0  avg  13.220 ms  p99 170.479 ms  cpu 2667.393 us/txn  instr   4531078/txn
+  pair 3  oltp_read_write    guard off  tps      606.4  avg  13.190 ms  p99 170.479 ms  cpu 2643.045 us/txn  instr   4482106/txn
+  pair 4  oltp_point_select  guard off  tps    88794.3  avg   0.090 ms  p99   0.147 ms  cpu   76.530 us/txn  instr     77779/txn
+  pair 4  oltp_point_select  guard on   tps    84774.9  avg   0.090 ms  p99   0.176 ms  cpu   79.251 us/txn  instr     79354/txn
+  pair 4  oltp_point_select  guard on   tps    83512.0  avg   0.100 ms  p99   0.166 ms  cpu   80.548 us/txn  instr     79516/txn
+  pair 4  oltp_point_select  guard off  tps    89468.7  avg   0.090 ms  p99   0.141 ms  cpu   75.761 us/txn  instr     77824/txn
+  pair 4  oltp_read_write    guard off  tps      611.4  avg  13.080 ms  p99 164.449 ms  cpu 2593.045 us/txn  instr   4466545/txn
+  pair 4  oltp_read_write    guard on   tps      620.0  avg  12.890 ms  p99 161.514 ms  cpu 2661.245 us/txn  instr   4477337/txn
+  pair 4  oltp_read_write    guard on   tps      603.5  avg  13.250 ms  p99 173.577 ms  cpu 2690.764 us/txn  instr   4541005/txn
+  pair 4  oltp_read_write    guard off  tps      622.3  avg  12.840 ms  p99 144.974 ms  cpu 2632.007 us/txn  instr   4496510/txn
+  pair 5  oltp_point_select  guard off  tps    79165.7  avg   0.100 ms  p99   0.285 ms  cpu   76.057 us/txn  instr     78231/txn
+  pair 5  oltp_point_select  guard on   tps    78759.7  avg   0.100 ms  p99   0.252 ms  cpu   82.311 us/txn  instr     79801/txn
+  pair 5  oltp_point_select  guard on   tps    61118.4  avg   0.130 ms  p99   0.432 ms  cpu   87.532 us/txn  instr     80263/txn
+  pair 5  oltp_point_select  guard off  tps    62557.3  avg   0.130 ms  p99   0.654 ms  cpu   80.666 us/txn  instr     78901/txn
+  pair 5  oltp_read_write    guard off  tps      500.9  avg  15.960 ms  p99 189.929 ms  cpu 2652.287 us/txn  instr   4498109/txn
+  pair 5  oltp_read_write    guard on   tps      514.6  avg  15.540 ms  p99 193.380 ms  cpu 2729.108 us/txn  instr   4552034/txn
+  pair 5  oltp_read_write    guard on   tps      591.0  avg  13.530 ms  p99 164.449 ms  cpu 2749.743 us/txn  instr   4538190/txn
+  pair 5  oltp_read_write    guard off  tps      583.7  avg  13.700 ms  p99 170.479 ms  cpu 2623.947 us/txn  instr   4506100/txn
+== guard overhead per pair (median of its runs), then the median over pairs
+  oltp_point_select  tps          pairs: +5.64% -0.80% +2.00% +5.93% +1.32%  median +2.00%
+  oltp_point_select  avg latency  pairs: +0.00% +0.00% +0.00% +5.56% +0.00%  median +0.00%
+  oltp_point_select  p99 latency  pairs: +4.42% -3.74% +4.30% +18.75% -27.16%  median +4.30%
+  oltp_point_select  cpu/txn      pairs: +5.75% -0.27% +1.52% +4.93% +8.37%  median +4.93%
+  oltp_point_select  instr/txn    pairs: +2.31% +2.21% +2.23% +2.10% +1.87%  median +2.21%
+  oltp_read_write    tps          pairs: -0.29% -0.87% -0.69% +0.84% -1.90%  median -0.69%
+  oltp_read_write    avg latency  pairs: -0.27% -0.84% -0.68% +0.85% -1.99%  median -0.68%
+  oltp_read_write    p99 latency  pairs: -3.16% -0.10% +0.92% +8.30% -0.72%  median -0.10%
+  oltp_read_write    cpu/txn      pairs: +2.86% +1.05% +1.07% +2.43% +3.84%  median +2.43%
+  oltp_read_write    instr/txn    pairs: +1.31% +0.67% +1.51% +0.62% +0.96%  median +0.96%
+== TPS, latency and CPU time are reported only: on a shared host they vary by more than the effect
+== PASS: median instructions-per-transaction overhead at most 3% on every workload
+rc=0

@@ -33,7 +33,8 @@
 # the effect; they are reported, not gated). 0: at most INSTR_BUDGET on every workload;
 # 1: above it on a workload; 2: the benchmark could not run (bad arguments, setup or a failed
 # run); 3: no instruction counts (`sudo -n perf` does not work), so nothing was gated.
-# RFC 0001 §10 accepted about 2.3% on point select and about 1% on read/write.
+# RFC 0001 §10 accepted about 2.3% of the instructions per point-select transaction (and about
+# 1% in TPS on read/write, which this gate does not check).
 set -u
 if [ $# -lt 2 ]; then
 	echo "usage: $0 <mysql-image> <artifact-dir> [pairs] [rounds] [seconds] [threads]" >&2
