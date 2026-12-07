@@ -43,6 +43,8 @@ Summary: [smoke.txt](smoke.txt). The full output of every check, including the f
 
 ## Guard overhead on non-MCP traffic
 
+> **Superseded:** the overhead figures below were rerun on 2026-12-07 with an improved method (fresh tables and a settled server before every writing run). See [2026-12-07](../2026-12-07/README.md): +2.21% (point select) and +0.96% (read/write) instructions per transaction.
+
 **What it measures:** the cost of having `component_mcp_guard` installed for ordinary sessions, meaning accounts without `MCP_USER` (RFC 0001 §10). It does not measure the cost of MCP tool calls.
 
 **Method** (`scripts/bench-mcp-guard.sh mysql:26.10.0 <dir> 5 2 30 8`):
