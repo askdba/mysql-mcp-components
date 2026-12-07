@@ -30,8 +30,8 @@ Raw log: [bench-mcp-guard-26.10.0-arm64.log](bench-mcp-guard-26.10.0-arm64.log).
 | `oltp_read_write` | **+0.96%** (pairs +0.62% to +1.51%) | +2.43% (+1.05% to +3.84%) | −0.69% (−1.90% to +0.84%) | −0.10% (−3.16% to +8.30%) |
 
 How to read this:
-- Both instruction figures agree with what RFC 0001 §10 accepted: about 2.3% per point-select transaction and about 1% on read/write.
-- **Read/write is now steady:** TPS stayed between 500.9 and 626.6 over all 20 runs (85.9 to 680.3 on 2026-12-05), and its TPS overhead across pairs is within ±2%.
+- **Against RFC 0001 §10:** it accepted about 2.3% in instructions per point-select transaction, and the point-select result (+2.21%) agrees. For read/write it accepted about 1% in **TPS**, not instructions: the read/write TPS result here is −0.69% (pairs −1.90% to +0.84%), within that bound. The read/write instruction figure (+0.96%) has no RFC counterpart and is reported for information.
+- **Read/write varies much less than on 2026-12-05:** TPS ranged from 500.9 to 626.6 over all 20 runs (85.9 to 680.3 before), and its TPS overhead across pairs is within ±2%. Throughput still moves within a pair: pair 5 rose from 500.9 to 591.0 TPS over its runs, in both modes.
 - **Point select still varies with the host:** in pair 5, throughput fell from about 79,000 to about 62,000 TPS in both modes, so its TPS, CPU time and p99 are reported for completeness only. On a point select of about 0.09 ms, sysbench's latency resolution is coarse as well.
 - Most of the remaining cost is MySQL's own event dispatch to a subscribed component, which a component cannot reduce (RFC 0001 §10).
 
