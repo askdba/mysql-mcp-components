@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Overhead of component_mcp_guard on non-MCP traffic (RFC 0001 §10 go/no-go: "guard overhead
-# under 1% p99 on non-MCP traffic").
+# Overhead of component_mcp_guard on non-MCP traffic (RFC 0001 §10: first "guard overhead under
+# 1% p99 on non-MCP traffic"; since 2026-11-06 accepted at about 2.3% of the instructions per
+# point-select transaction and about 1% TPS on read/write).
 #
 # sysbench runs as an ordinary account (no MCP_USER) against pairs of servers from the official
 # MySQL image with the same data: in each pair one server never has the guard and the other has

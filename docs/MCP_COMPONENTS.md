@@ -208,7 +208,7 @@ The option is `mcp.read_only`, `mcp.deny_system_schemas`, `mcp.allowed_schemas` 
 
 ### Overhead on non-MCP traffic
 
-RFC 0001 §10 asks for "guard overhead under 1% p99 on non-MCP traffic". `scripts/bench-mcp-guard.sh <mysql-image> <artifact-dir> [pairs] [rounds] [seconds] [threads]` measures it with sysbench, run as an account without `MCP_USER`:
+RFC 0001 §10 first asked for "guard overhead under 1% p99 on non-MCP traffic". Since 2026-11-06 it accepts the guard's overhead at about 2.3% of the instructions per `oltp_point_select` transaction and about 1% TPS on `oltp_read_write`: a 1% bound would need a server change (see below). `scripts/bench-mcp-guard.sh <mysql-image> <artifact-dir> [pairs] [rounds] [seconds] [threads]` measures it with sysbench, run as an account without `MCP_USER`:
 
 - **Fresh server pairs.** Each pair is two servers from the official image with the same data: one never has the guard, the other has it installed before the data is loaded. Runs alternate between them in ABBA order (the idle one paused), and the result is the median, over pairs, of each pair's overhead. A server instance's speed varies from start to start by more than 1%. Installing and then uninstalling the guard on one server does not work either, because the server does not return to its pre-install cost.
 - **Per run:** TPS, average latency, p99 (from sysbench's histogram, since the printed percentile is too coarse below a millisecond; its buckets are about 1.8% apart), server CPU per transaction (cgroup), and, when `sudo -n perf` works, **instructions retired by mysqld per transaction**. Instruction counts are almost independent of cache, clock and neighbour load, so they show small per-statement costs that timing hides on a shared host.
@@ -224,7 +224,16 @@ Measured on MySQL 26.10.0, aarch64 (16 cores, a shared host), `oltp_point_select
 | guard with [#276](https://github.com/askdba/myvector/pull/276) (no command events on 9.0+) | +2.3% |
 | no-op, query events only / command events only / table-access events only | +1.05% / +1.03% / +0.43% |
 
-Most of the cost is MySQL's event-tracking dispatch for the event classes the guard needs (query, table access), not guard code, which adds about 0.6%. With `oltp_read_write` (many statements per transaction) the guard costs about 2.6% CPU per transaction and under 1% TPS. **Status of the criterion:** p99 medians are within noise on this host (single pairs vary by ±5–15%), so p99 cannot be resolved to 1% here, and the point-select CPU cost (about 2.3%) is above 1%. Deciding it needs a dedicated amd64 host and a load client that records exact per-query latencies, as sysbench's histogram cannot resolve a 1% p99 change ([#256](https://github.com/askdba/myvector/issues/256)).
+Most of the cost is MySQL's event-tracking dispatch for the event classes the guard needs (query, table access), not guard code, which adds about 0.6%.
+
+**Release 1.0.0-rc.2** (MySQL 26.10.0, arm64, a shared host; 5 pairs, fresh tables before every read/write run), from [benchmarks/2026-12-07](benchmarks/2026-12-07/README.md):
+
+| Workload | Instructions per transaction | TPS | Accepted (RFC 0001 §10) |
+|---|---|---|---|
+| `oltp_point_select` | **+2.21%** (pairs +1.87% to +2.31%) | +2.00% (−0.80% to +5.93%) | about 2.3% of the instructions |
+| `oltp_read_write` | +0.96% (pairs +0.62% to +1.51%) | **−0.69%** (−1.90% to +0.84%) | about 1% TPS |
+
+Both are within what the RFC accepted. Point-select timings (TPS, CPU time, p99) vary with a shared host by more than the effect, so its instruction count is the figure to quote. **Not yet measured:** amd64, and p99 to 1%, which needs a dedicated host and a load client that records exact per-query latencies, as sysbench's histogram cannot resolve a 1% p99 change ([#256](https://github.com/askdba/myvector/issues/256)).
 
 #### Why the guard does not subscribe only while MCP sessions are connected
 
