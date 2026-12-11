@@ -2,7 +2,7 @@
 
 Server-side components for [mysql-mcp-server](https://github.com/askdba/mysql-mcp-server), designed in its [RFC 0001](https://github.com/askdba/mysql-mcp-server/blob/main/docs/rfc/0001-mysql-component-architecture.md). `scripts/build-components-docker.sh mysql-<version> <out-dir>` builds `component_mcp_guard.so` for that exact MySQL release (add `BUILD_ENDPOINT=ON` for `component_mcp` on 26.10). They were developed in [askdba/myvector](https://github.com/askdba/myvector), where their earlier issues and pull requests live.
 
-Release **1.0.0-rc.2** (the components share the repository's version; the tool pack has its own).
+Release **1.0.0** (the components share the repository's version; the tool pack has its own).
 
 | Component | What it is | Servers |
 |---|---|---|
@@ -226,7 +226,7 @@ Measured on MySQL 26.10.0, aarch64 (16 cores, a shared host), `oltp_point_select
 
 Most of the cost is MySQL's event-tracking dispatch for the event classes the guard needs (query, table access), not guard code, which adds about 0.6%.
 
-**Release 1.0.0-rc.2** (MySQL 26.10.0, arm64, a shared host; 5 pairs, fresh tables before every read/write run), from [benchmarks/2026-12-07](benchmarks/2026-12-07/README.md):
+**Release 1.0.0-rc.2**, the same code as 1.0.0 (MySQL 26.10.0, arm64, a shared host; 5 pairs, fresh tables before every read/write run), from [benchmarks/2026-12-07](benchmarks/2026-12-07/README.md):
 
 | Workload | Instructions per transaction | TPS | Accepted (RFC 0001 §10) |
 |---|---|---|---|
