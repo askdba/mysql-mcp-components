@@ -2,5 +2,5 @@
   "name": "component_mcp_guard",
   "description": "Enforces MCP policy on mysql-mcp-server sessions inside mysqld (RFC 0001)",
   "license": "GPL",
-  "version": "1.0.0-rc.2"
+  "version": "1.0.0"
 }
