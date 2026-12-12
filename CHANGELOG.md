@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- **Docs: the stored-function read limitation also applies through views** ([#2](https://github.com/askdba/mysql-mcp-components/issues/2)). A `SQL SECURITY DEFINER` view in an allowed schema checks `EXECUTE` on the functions it calls against its definer, so an MCP account without `EXECUTE` on them still gets their reads through the view. The mitigation in `docs/MCP_COMPONENTS.md` now covers views, and `scripts/test-mcp-guard.sh` shows this path in a second KNOWN LIMITATION check.
+
 ## [1.0.0] - 2026-12-11
 
 The first stable release: the code of 1.0.0-rc.2. No issue was filed against rc.2 during its week of bake. Its [release validation](docs/benchmarks/2026-12-05/README.md) passed, except that the first `mysql-mcp:8.4` image test run had two failures (a container that did not start, and a check that depended on it) whose cause was not determined; two reruns passed. [Guard overhead](docs/benchmarks/2026-12-07/README.md): +2.21% of the instructions per point-select transaction and −0.69% TPS on read/write, within RFC 0001 §10.

@@ -155,6 +155,7 @@ CREATE SQL SECURITY DEFINER VIEW d2.v_d1 AS SELECT i FROM d1.t;
 INSERT INTO d2.t VALUES (42);")
 out="$out$(printf 'DELIMITER $$\nCREATE FUNCTION d1.f_read_d2() RETURNS INT READS SQL DATA SQL SECURITY DEFINER BEGIN RETURN (SELECT MAX(i) FROM d2.t); END$$\n' |
 	docker exec -i "$CNAME" mysql -h127.0.0.1 -uroot -ptestpass 2>&1 | grep -v "Using a password")"
+out="$out$(sql "CREATE SQL SECURITY DEFINER VIEW d1.v_f AS SELECT d1.f_read_d2() AS x")"
 expect "view fixtures" "$out" "^$"
 # packet SQL: run SQL as one COM_QUERY packet (a multi-statement packet if it has several).
 packet() { printf 'DELIMITER ~~\n%s~~\n' "$1" | docker exec -i "$CNAME" mysql -h127.0.0.1 -umcp -pmcppass1 -N --batch 2>&1 | grep -v "Using a password"; }
@@ -165,6 +166,8 @@ denied "nested view over another schema" "$(mcp "SELECT * FROM d1.v_nested")" "m
 expect "view in another schema over allowed tables (rules apply to base tables)" "$(mcp "SELECT COUNT(*) FROM d2.v_d1")" "^[0-9]+$"
 denied "multi-statement packet: disallowed read in the second statement" "$(packet "SELECT 1; SELECT * FROM d2.t")" "mcp.allowed_schemas"
 expect "KNOWN LIMITATION: a stored function's reads are not seen by the schema rules" "$(mcp "SELECT d1.f_read_d2()")" "^42$"
+# A definer view checks EXECUTE on the functions it calls against its definer, so the account's EXECUTE grants do not stop this path.
+expect "KNOWN LIMITATION: ... also through a view that calls the function" "$(mcp "SELECT x FROM d1.v_f")" "^42$"
 # Statements whose table reads raise no table access events are refused under the rules.
 denied "SET with a subquery over another schema" "$(mcp "SET @x = (SELECT MAX(i) FROM d2.t); SELECT @x")" "mcp.allowed_schemas"
 denied "DO with a subquery" "$(mcp "DO @x := (SELECT MAX(i) FROM d2.t)")" "mcp.allowed_schemas"
@@ -199,7 +202,7 @@ expect "parity table: guard verdicts ($parity_rows statements)" "${parity_bad:-o
 d1_state() { sql "SELECT CONCAT_WS(',', (SELECT GROUP_CONCAT(i ORDER BY i) FROM d1.t),
 	(SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = 'd1' AND TABLE_NAME = 't'),
 	(SELECT GROUP_CONCAT(TABLE_NAME ORDER BY TABLE_NAME) FROM information_schema.TABLES WHERE TABLE_SCHEMA = 'd1'))"; }
-expect "parity table: nothing was written" "$(d1_state)" "^1,1,t,v_d2,v_nested,v_sys$"
+expect "parity table: nothing was written" "$(d1_state)" "^1,1,t,v_d2,v_f,v_nested,v_sys$"
 
 # --- sessions opened by components (command services), as component_mcp opens them -----------
 # A component's "local" session that impersonates an MCP account raises no connection event;
