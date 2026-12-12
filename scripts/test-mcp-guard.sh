@@ -166,7 +166,7 @@ denied "nested view over another schema" "$(mcp "SELECT * FROM d1.v_nested")" "m
 expect "view in another schema over allowed tables (rules apply to base tables)" "$(mcp "SELECT COUNT(*) FROM d2.v_d1")" "^[0-9]+$"
 denied "multi-statement packet: disallowed read in the second statement" "$(packet "SELECT 1; SELECT * FROM d2.t")" "mcp.allowed_schemas"
 expect "KNOWN LIMITATION: a stored function's reads are not seen by the schema rules" "$(mcp "SELECT d1.f_read_d2()")" "^42$"
-# A view runs the functions it calls with its definer's privileges, so EXECUTE grants do not stop this path.
+# A definer view checks EXECUTE on the functions it calls against its definer, so the account's EXECUTE grants do not stop this path.
 expect "KNOWN LIMITATION: ... also through a view that calls the function" "$(mcp "SELECT x FROM d1.v_f")" "^42$"
 # Statements whose table reads raise no table access events are refused under the rules.
 denied "SET with a subquery over another schema" "$(mcp "SET @x = (SELECT MAX(i) FROM d2.t); SELECT @x")" "mcp.allowed_schemas"

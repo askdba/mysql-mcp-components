@@ -2,7 +2,7 @@
 
 ## [Unreleased]
 
-- **Docs: the stored-function read limitation also applies through views** ([#2](https://github.com/askdba/mysql-mcp-components/issues/2)). A `SQL SECURITY DEFINER` view in an allowed schema runs the functions it calls with its definer's privileges, so an MCP account without `EXECUTE` on them still gets their reads through the view. The mitigation in `docs/MCP_COMPONENTS.md` now covers views, and `scripts/test-mcp-guard.sh` shows this path in a second KNOWN LIMITATION check.
+- **Docs: the stored-function read limitation also applies through views** ([#2](https://github.com/askdba/mysql-mcp-components/issues/2)). A `SQL SECURITY DEFINER` view in an allowed schema checks `EXECUTE` on the functions it calls against its definer, so an MCP account without `EXECUTE` on them still gets their reads through the view. The mitigation in `docs/MCP_COMPONENTS.md` now covers views, and `scripts/test-mcp-guard.sh` shows this path in a second KNOWN LIMITATION check.
 
 ## [1.0.0] - 2026-12-11
 
