@@ -21,15 +21,49 @@ REPO=$(cd "$(dirname "$0")/.." && pwd)
 CNAME=mcp-guard-test-$(printf '%s' "$TAG" | tr -c 'a-zA-Z0-9.-' '-')-$$
 PASS=0
 FAIL=0
+SKIP=0
 ok() { PASS=$((PASS + 1)); printf '  PASS  %s\n' "$1"; }
 bad() { FAIL=$((FAIL + 1)); printf '  FAIL  %s  -- %s\n' "$1" "$2"; }
+# skip LABEL REASON: a block that cannot run against this build (it is not a failure).
+skip() { SKIP=$((SKIP + 1)); printf '  SKIP  %s  -- %s\n' "$1" "$2"; }
 CNAME_LCTN=$CNAME-lctn
-cleanup() { docker rm -f -v "$CNAME" "$CNAME_LCTN" >/dev/null 2>&1; }
+# F5 guarantee: no exit path leaves mcp.enabled=OFF behind. The F5 block sets F5_OFF=1
+# before closing admission and clears it after restoring; the trap restores on any exit.
+# The LC-4 block toggles mcp.read_only OFF for a few statements; the trap restores it
+# unconditionally so an abort inside that window cannot leave it off.
+F5_OFF=0
+cleanup() {
+	[ "$F5_OFF" = 1 ] && sql "SET GLOBAL mcp.enabled = ON" >/dev/null 2>&1
+	sql "SET GLOBAL mcp.read_only = ON" >/dev/null 2>&1
+	sql "SET GLOBAL mcp.test_kill_identity_mismatch = OFF" >/dev/null 2>&1
+	sql "SET GLOBAL mcp.test_drop_statement_end = OFF" >/dev/null 2>&1
+	if [ -n "${ASAN_LOG_DIR:-}" ]; then
+		mkdir -p "$ASAN_LOG_DIR"
+		for ac in "${CNAME_LCTN%-lctn}" "$CNAME_LCTN"; do
+			at="main"; [ "$ac" = "$CNAME_LCTN" ] && at="lctn"
+			docker logs "$ac" >"$ASAN_LOG_DIR/docker-logs-$at.log" 2>&1 || true
+			st=$(mktemp -d /tmp/mcp-guard-asan.XXXXXX 2>/dev/null || true)
+			if [ -n "${st:-}" ] && docker cp "$ac:/tmp" "$st/tmp" >/dev/null 2>&1; then
+				for af in "$st"/tmp/asan*; do
+					[ -f "$af" ] && cp "$af" "$ASAN_LOG_DIR/${at}-$(basename "$af")" 2>/dev/null || true
+				done
+			fi
+			case "${st:-}" in
+				/tmp/mcp-guard-asan.*) [ -d "$st" ] && rm -rf -- "$st" ;;
+			esac
+		done
+	fi
+	docker rm -f -v "$CNAME" "$CNAME_LCTN" >/dev/null 2>&1
+}
 trap cleanup EXIT
 
 # as USER PASS SQL: run SQL over TCP; prints rows (tab-separated) or the client error.
-as() { docker exec -i "$CNAME" mysql -h127.0.0.1 -u"$1" -p"$2" -N --batch -e "$3" 2>&1 | grep -v "Using a password"; }
+# The client charset is named: in the image's C locale the mysql client would pick latin1,
+# and the guard refuses every statement an MCP client sends under anything but utf8mb4.
+as() { docker exec -i "$CNAME" mysql --default-character-set=utf8mb4 -h127.0.0.1 -u"$1" -p"$2" -N --batch -e "$3" 2>&1 | grep -v "Using a password"; }
 sql() { as root testpass "$1"; }
+# Over the unix socket: root@localhost carries the PROXY privilege, root@'%' (TCP) does not.
+sqllocal() { docker exec -i "$CNAME" mysql -uroot -ptestpass -N --batch -e "$1" 2>&1 | grep -v "Using a password"; }
 # Over TCP, so readiness cannot be reported by the entrypoint's temporary init server.
 wait_ready() {
 	for _ in $(seq 1 90); do
@@ -43,6 +77,9 @@ expect() {
 	if printf '%s\n' "$2" | grep -Eq -- "$3"; then ok "$1"; else bad "$1" "got: $(printf '%s' "$2" | head -c 200)"; fi
 }
 denied() { expect "$1" "$2" "ERROR 1290 .*$3"; }
+# has_test_hook NAME: the guard was built with MCP_GUARD_TEST_HOOKS=ON and registered the
+# test-only variable mcp.NAME (release builds and the ASAN build have neither).
+has_test_hook() { [ -n "$(sql "SHOW GLOBAL VARIABLES LIKE 'mcp.$1'")" ]; }
 
 echo "== mysql:$TAG"
 docker run -d --name "$CNAME" -e MYSQL_ROOT_PASSWORD=testpass "mysql:$TAG" >/dev/null || exit 1
@@ -82,6 +119,9 @@ out="$out$(printf 'DELIMITER $$\nCREATE FUNCTION d1.f_write() RETURNS INT DETERM
 expect "fixtures" "$out" "^$"
 expect "GRANT ALL after install includes MCP_USER and MCP_ADMIN" "$(sql "SHOW GRANTS FOR dba@'%'")" "MCP_ADMIN.*MCP_USER|MCP_USER.*MCP_ADMIN"
 mcp() { as mcp mcppass1 "$1"; }
+# The same over a utf8mb4 connection: the image's client has no locale and connects as
+# latin1, under which the guard refuses any non-ASCII statement text.
+mcpu() { docker exec -i "$CNAME" mysql --default-character-set=utf8mb4 -h127.0.0.1 -umcp -pmcppass1 -N --batch -e "$1" 2>&1 | grep -v "Using a password"; }
 
 # --- MCP sessions: what is allowed --------------------------------------------------------
 expect "mcp: SELECT" "$(mcp "SELECT COUNT(*) FROM d1.t")" "^1$"
@@ -90,6 +130,10 @@ expect "mcp: information_schema" "$(mcp "SELECT TABLE_NAME FROM information_sche
 expect "mcp: performance_schema.global_status" "$(mcp "SELECT VARIABLE_NAME FROM performance_schema.global_status WHERE VARIABLE_NAME='Uptime'")" "^Uptime$"
 expect "mcp: session SET" "$(mcp "SET SESSION sql_mode = ''; SELECT 1")" "^1$"
 expect "mcp: CALL mysql_mcp tool pack" "$(mcp "CALL mysql_mcp.list_tables('d1')")" "^t	"
+# The pack is created under utf8mb4 (mysql_mcp.sql sets it), so an argument with non-ASCII
+# text is not refused as text a routine of another charset prepared.
+expect "mcp: tool pack call with a non-ASCII argument" "$(mcpu "CALL mysql_mcp.list_tables('$(printf '\346\225\260\346\215\256')'); SELECT 'done'")" "^done$"
+expect "tool pack routines are created under utf8mb4" "$(sql "SELECT COUNT(*) FROM information_schema.routines WHERE routine_schema = 'mysql_mcp' AND character_set_client <> 'utf8mb4'")" "^0$"
 expect "mcp: EXPLAIN" "$(mcp "EXPLAIN SELECT * FROM d1.t")" "SIMPLE|Table scan"
 expect "mcp: session counted while connected" "$(mcp "SHOW GLOBAL STATUS LIKE 'mcp.sessions_connected'")" "	1$"
 
@@ -103,6 +147,10 @@ denied "mcp: TRUNCATE" "$(mcp "TRUNCATE d1.t")" "mcp.read_only"
 denied "mcp: SELECT ... FOR UPDATE" "$(mcp "SELECT * FROM d1.t FOR UPDATE")" "mcp.read_only"
 denied "mcp: FOR SHARE in an executable comment" "$(mcp "SELECT * FROM d1.t /*!80000 FOR SHARE */")" "mcp.read_only"
 denied "mcp: SELECT ... INTO OUTFILE" "$(mcp "SELECT * FROM d1.t INTO OUTFILE '/tmp/x'")" "mcp.read_only"
+sql "GRANT FILE ON *.* TO mcp@'%'" >/dev/null
+denied "mcp: SELECT LOAD_FILE" "$(mcp "SELECT LOAD_FILE('/etc/hostname')")" "mcp.read_only"
+denied "mcp: LOAD_FILE into a session variable" "$(mcp "SET @contents = LOAD_FILE('/etc/hostname'); SELECT @contents")" "mcp.read_only"
+sql "REVOKE FILE ON *.* FROM mcp@'%'" >/dev/null
 denied "mcp: SET GLOBAL" "$(mcp "SET GLOBAL max_connections = 10")" "mcp.read_only"
 denied "mcp: CALL outside mysql_mcp" "$(mcp "CALL d1.nope()")" "mcp.read_only"
 denied "mcp: DELETE through PREPARE/EXECUTE" "$(mcp "PREPARE s FROM 'DELETE FROM d1.t'; EXECUTE s")" "mcp.read_only"
@@ -115,6 +163,238 @@ expect "mcp: nothing was written" "$(sql "SELECT COUNT(*) FROM d1.t")" "^1$"
 
 # --- schema rules ---------------------------------------------------------------------------
 denied "mcp: mysql schema (deny_system_schemas)" "$(mcp "SELECT COUNT(*) FROM mysql.user")" "mcp.deny_system_schemas"
+sql "GRANT SELECT ON performance_schema.* TO mcp@'%'" >/dev/null
+denied "mcp: Performance Schema statement history" "$(mcp "SELECT SQL_TEXT FROM performance_schema.events_statements_current")" "mcp.deny_system_schemas"
+denied "mcp: Performance Schema transaction history" "$(mcp "SELECT STATE FROM performance_schema.events_transactions_current")" "mcp.deny_system_schemas"
+denied "mcp: Performance Schema stage history" "$(mcp "SELECT EVENT_NAME FROM performance_schema.events_stages_current")" "mcp.deny_system_schemas"
+denied "mcp: unqualified history after USE performance_schema" "$(mcp "USE performance_schema; SELECT SQL_TEXT FROM events_statements_current")" "mcp.deny_system_schemas"
+denied "mcp: ANSI-quoted Performance Schema history" "$(mcp "SET SESSION sql_mode='ANSI_QUOTES'; SELECT \"SQL_TEXT\" FROM \"performance_schema\".\"events_statements_current\"")" "mcp.deny_system_schemas"
+expect "mcp: Performance Schema status remains readable" "$(mcp "SELECT VARIABLE_NAME FROM performance_schema.global_status WHERE VARIABLE_NAME='Uptime'")" "^Uptime$"
+# The allow-list: only the tables the tool pack and mysql-mcp-server actually read stay
+# available; everything else can carry other sessions' SQL text, variable values or lock data.
+denied "mcp: threads (other sessions' PROCESSLIST_INFO)" "$(mcp "SELECT PROCESSLIST_INFO FROM performance_schema.threads LIMIT 1")" "mcp.deny_system_schemas"
+denied "mcp: user_variables_by_thread" "$(mcp "SELECT VARIABLE_VALUE FROM performance_schema.user_variables_by_thread LIMIT 1")" "mcp.deny_system_schemas"
+denied "mcp: prepared_statements_instances" "$(mcp "SELECT SQL_TEXT FROM performance_schema.prepared_statements_instances LIMIT 1")" "mcp.deny_system_schemas"
+denied "mcp: data_locks" "$(mcp "SELECT LOCK_DATA FROM performance_schema.data_locks LIMIT 1")" "mcp.deny_system_schemas"
+expect "mcp: tool pack list_status (global_status) works" "$(mcp "CALL mysql_mcp.list_status('Uptime')")" "^Uptime"
+expect "mcp: mcp_tool_calls stays readable" "$(mcp "SELECT COUNT(*) >= 0 FROM performance_schema.mcp_tool_calls")" "^1$"
+expect "mcp: a history-named alias is not a table reference" "$(mcp "SELECT 1 AS events_statements_x")" "^1$"
+# STRAIGHT_JOIN introduces a table reference too (manager review): an unqualified
+# non-allow-listed PFS table after it is denied; an allow-listed one still works.
+denied "mcp: unqualified PFS table after STRAIGHT_JOIN" "$(mcp "USE performance_schema; SELECT COUNT(*) FROM d1.t STRAIGHT_JOIN threads")" "mcp.deny_system_schemas"
+expect "mcp: STRAIGHT_JOIN to an allow-listed PFS table works" "$(mcp "USE performance_schema; SELECT COUNT(*) >= 0 FROM d1.t STRAIGHT_JOIN global_status")" "^1$"
+# STRAIGHT_JOIN is also a select option right after SELECT: it must not arm a table factor
+# (pre-fix marked FROM or the select item as table_start under USE performance_schema).
+expect "mcp: STRAIGHT_JOIN select option over allow-listed global_status" "$(mcp "USE performance_schema; SELECT STRAIGHT_JOIN COUNT(*) >= 0 FROM global_status")" "^1$"
+
+# --- CodeRabbit round 2: statement-text scan on a live server (chunk 1 policy) ----------------
+# Parenthesized table factors are table references (live-verified on 8.4.11 via
+# single_table_parens); scalar and function-call parens over a history-named alias are not.
+denied "parenthesized PFS table factor" "$(mcp "USE performance_schema; SELECT SQL_TEXT FROM (events_statements_history_long)")" "mcp.deny_system_schemas"
+denied "doubly parenthesized PFS table factor" "$(mcp "USE performance_schema; SELECT COUNT(*) FROM ((events_statements_current))")" "mcp.deny_system_schemas"
+denied "parenthesized join over a PFS table" "$(mcp "USE performance_schema; SELECT COUNT(*) >= 0 FROM (global_status JOIN events_statements_current ON 1 = 1)")" "mcp.deny_system_schemas"
+denied "table-list comma then parenthesized factor" "$(mcp "USE performance_schema; SELECT COUNT(*) >= 0 FROM d1.t g, (events_statements_current)")" "mcp.deny_system_schemas"
+expect "scalar paren over a history-named alias is not a table reference" "$(mcp "USE performance_schema; SELECT (events_statements_history_long) FROM (SELECT 7 AS events_statements_history_long) d")" "^7$"
+expect "function argument over a history-named alias is not a table reference" "$(mcp "USE performance_schema; SELECT COUNT(events_statements_history_long) FROM (SELECT 7 AS events_statements_history_long) d")" "^1$"
+# The alias carve-out is gone: a performance_schema-qualified name whose table part is
+# not allow-listed is denied fail closed whatever its position, so the schema-qualified
+# column spelling performance_schema.VARIABLE_NAME is refused even over a table alias
+# named performance_schema (live-valid SQL: the server resolves the column through the
+# alias and returns 1 without the guard). An ordinary alias still works.
+denied "mcp: alias-qualified performance_schema column denied fail-closed (AS)" "$(mcp "USE performance_schema; SELECT COUNT(performance_schema.VARIABLE_NAME) >= 0 FROM global_status AS performance_schema")" "mcp.deny_system_schemas"
+expect "mcp: AS alias over an allow-listed PFS table still works" "$(mcp "USE performance_schema; SELECT g.VARIABLE_NAME FROM global_status AS g WHERE g.VARIABLE_NAME='Uptime'")" "^Uptime$"
+denied "parenthesized qualified PFS table" "$(mcp "SELECT COUNT(*) FROM (performance_schema.events_statements_current)")" "mcp.deny_system_schemas"
+# F4: CTE names resolve in scope; every CTE body is still scanned for physical tables.
+expect "simple CTE under USE performance_schema" "$(mcp "USE performance_schema; WITH c AS (SELECT 1 AS n) SELECT n FROM c")" "^1$"
+expect "CTE column list" "$(mcp "USE performance_schema; WITH c(a, b) AS (SELECT 1, 2) SELECT a FROM c")" "^1$"
+expect "multiple CTEs: a later body sees the earlier one" "$(mcp "USE performance_schema; WITH a AS (SELECT 1), b AS (SELECT * FROM a) SELECT * FROM b")" "^1$"
+expect "nested CTE shadows the outer name" "$(mcp "USE performance_schema; WITH c AS (SELECT 1 AS n) SELECT * FROM (WITH c AS (SELECT 2 AS n) SELECT n FROM c) d")" "^2$"
+expect "outer CTE visible inside a subquery" "$(mcp "USE performance_schema; WITH c AS (SELECT 1 AS n) SELECT * FROM (SELECT n FROM c) d")" "^1$"
+expect "recursive CTE" "$(mcp "USE performance_schema; WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM c WHERE n < 2) SELECT n FROM c" | tr '\n' ' ')" "^1 2 $"
+# Restricted-name CTEs with clean bodies are allowed (live-verified on 8.4.11): the
+# unqualified reference resolves to the CTE, so no physical PFS table is read. The
+# denied traps below are the body-self-reference and later-CTE-visibility cases.
+expect "restricted-name CTE with a clean body is allowed" "$(mcp "USE performance_schema; WITH events_statements_history_long AS (SELECT 1 AS n) SELECT n FROM events_statements_history_long")" "^1$"
+expect "recursive restricted-name CTE is allowed" "$(mcp "USE performance_schema; WITH RECURSIVE events_statements_history_long(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM events_statements_history_long WHERE n < 2) SELECT n FROM events_statements_history_long" | tr '\n' ' ')" "^1 2 $"
+denied "CTE body reads a physical PFS table" "$(mcp "USE performance_schema; WITH c AS (SELECT SQL_TEXT FROM events_statements_history_long) SELECT * FROM c")" "mcp.deny_system_schemas"
+# Live-verified traps (grammar-8.4.11.log): a non-recursive CTE's self-name in its own
+# body IS the physical table, and a later CTE does not shadow a physical table in an
+# earlier body — both must stay denied.
+denied "non-recursive CTE self-name in its body is the physical table" "$(mcp "USE performance_schema; WITH events_statements_history_long AS (SELECT SQL_TEXT FROM events_statements_history_long) SELECT * FROM events_statements_history_long")" "mcp.deny_system_schemas"
+denied "later restricted-name CTE does not shadow in an earlier body" "$(mcp "USE performance_schema; WITH a AS (SELECT COUNT(*) FROM events_statements_current), events_statements_current AS (SELECT 1) SELECT * FROM a")" "mcp.deny_system_schemas"
+
+# --- CodeRabbit round 2: statement-text scan on a live server (chunk 2 policy) ----------------
+# LC-2..LC-7: forms the scanner must see through, checked unconditionally on every CI
+# version (no version-conditional checks; EXCEPT/INTERSECT are unit-only, not valid on
+# 8.4/9.7). The index gives the LC-2 hints a real index to name (d1.t has no PRIMARY
+# key). Every statement shape below was live-verified to execute cleanly on 8.4.11:
+# the guard refuses them at query start, but a guard failure would return clean rows,
+# not an error, so the denied checks catch it. SQL with backticks is passed in single
+# quotes so bash never runs them as command substitution.
+sql "CREATE INDEX d1_t_i_idx ON d1.t (i)" >/dev/null
+denied "mcp: USE INDEX FOR ORDER BY hint over a qualified PFS table (LC-2)" "$(mcp "SELECT * FROM d1.t USE INDEX FOR ORDER BY (d1_t_i_idx), performance_schema.events_statements_history_long")" "mcp.deny_system_schemas"
+denied "mcp: FORCE KEY FOR GROUP BY hint over a qualified PFS table (LC-2)" "$(mcp "SELECT * FROM d1.t FORCE KEY FOR GROUP BY (d1_t_i_idx), performance_schema.threads")" "mcp.deny_system_schemas"
+denied "mcp: USE INDEX FOR ORDER BY hint over an unqualified PFS table (LC-2)" "$(mcp "USE performance_schema; SELECT * FROM d1.t USE INDEX FOR ORDER BY (d1_t_i_idx), threads")" "mcp.deny_system_schemas"
+denied "mcp: FORCE INDEX FOR GROUP BY hint over an unqualified PFS table (LC-2)" "$(mcp "USE performance_schema; SELECT * FROM d1.t FORCE INDEX FOR GROUP BY (d1_t_i_idx), events_statements_history_long")" "mcp.deny_system_schemas"
+# FOR JOIN scope (live-valid on 8.4.11): index list parens are not table factors, but a
+# following table-list comma still is. COUNT(*) avoids cross-table column ambiguity.
+expect "mcp: USE INDEX FOR JOIN hint allowed under USE performance_schema" "$(mcp "USE performance_schema; SELECT COUNT(*) >= 0 FROM d1.t USE INDEX FOR JOIN (d1_t_i_idx)")" "^1$"
+denied "mcp: comma after FOR JOIN hint over an unqualified PFS table denied" "$(mcp "USE performance_schema; SELECT COUNT(*) FROM d1.t USE INDEX FOR JOIN (d1_t_i_idx), threads")" "mcp.deny_system_schemas"
+# Parenthesized table factor with FOR JOIN hint: index list is not a table factor, but a
+# comma after the hint's outer closing paren still starts a real table reference.
+expect "mcp: parenthesized FOR JOIN hint allowed under USE performance_schema" "$(mcp "USE performance_schema; SELECT COUNT(*) >= 0 FROM (d1.t USE INDEX FOR JOIN (d1_t_i_idx))")" "^1$"
+denied "mcp: comma after parenthesized FOR JOIN hint over unqualified PFS table denied" "$(mcp "USE performance_schema; SELECT COUNT(*) FROM (d1.t USE INDEX FOR JOIN (d1_t_i_idx)), threads")" "mcp.deny_system_schemas"
+# Scalar DML-named functions REPLACE()/INSERT()/TRUNCATE() are expressions, not table factors
+# (identifier arg VARIABLE_NAME must not get table_start under USE performance_schema).
+expect "mcp: scalar REPLACE over global_status under USE performance_schema" "$(mcp "USE performance_schema; SELECT REPLACE(VARIABLE_NAME, 'Uptime', 'U') FROM global_status WHERE VARIABLE_NAME='Uptime'")" "^U$"
+expect "mcp: scalar INSERT and TRUNCATE functions over global_status" "$(mcp "USE performance_schema; SELECT CONCAT(INSERT('abcdef',2,3,'XY'), ':', TRUNCATE(123.456,2)) FROM global_status LIMIT 1")" "^aXYef:123.45$"
+# CodeRabbit follow-up: unquoted DUAL pseudo-table and SHOW database operands under PFS.
+expect "mcp: unquoted DUAL pseudo-table after USE performance_schema" "$(mcp "USE performance_schema; SELECT 1 FROM DUAL")" "^1$"
+denied "mcp: DUAL FROM subquery still reads PFS table" "$(mcp "USE performance_schema; SELECT (SELECT COUNT(*) FROM threads) FROM DUAL")" "mcp.deny_system_schemas"
+expect "mcp: SHOW TABLES FROM db operand after USE performance_schema" "$(mcp "USE performance_schema; SHOW TABLES FROM d1")" "^t$"
+expect "mcp: SHOW FULL TABLES FROM db operand after USE performance_schema" "$(mcp "USE performance_schema; SHOW FULL TABLES FROM d1")" "^t[[:space:]]"
+expect "mcp: SHOW TABLE STATUS FROM db operand after USE performance_schema" "$(mcp "USE performance_schema; SHOW TABLE STATUS FROM d1")" "^t[[:space:]]"
+denied "mcp: SHOW TABLES WHERE subquery after USE performance_schema still refused" "$(mcp "USE performance_schema; SHOW TABLES FROM d1 WHERE (SELECT COUNT(*) FROM threads) > 0")" "mcp.deny_system_schemas"
+# The other SHOW forms with a database operand (sql_yacc.yy opt_db). SHOW TRIGGERS lists
+# nothing without the TRIGGER privilege and SHOW OPEN TABLES may list nothing: no error is
+# the check. In SHOW COLUMNS / SHOW INDEX only the SECOND from_or_in is the database; the
+# first names a table and stays a table position (fail closed).
+expect "mcp: SHOW TRIGGERS FROM db operand after USE performance_schema" "$(mcp "USE performance_schema; SHOW TRIGGERS FROM d1; SELECT 'ran'")" "^ran$"
+expect "mcp: SHOW OPEN TABLES FROM db operand after USE performance_schema" "$(mcp "USE performance_schema; SHOW OPEN TABLES FROM d1; SELECT 'ran'" | tail -1)" "^ran$"
+expect "mcp: SHOW EVENTS FROM db operand is not refused by the guard" "$(mcp "USE performance_schema; SHOW EVENTS FROM d1; SELECT 'ran'" | grep -c 'ERROR 1290')" "^0$"
+expect "mcp: SHOW COLUMNS IN tbl FROM db operand after USE performance_schema" "$(mcp "USE performance_schema; SHOW COLUMNS IN t FROM d1")" "^i[[:space:]]"
+expect "mcp: SHOW INDEX IN tbl FROM db operand after USE performance_schema" "$(mcp "USE performance_schema; SHOW INDEX IN t FROM d1")" "d1_t_i_idx"
+expect "mcp: SHOW EXTENDED FULL TABLES FROM db operand after USE performance_schema" "$(mcp "USE performance_schema; SHOW EXTENDED FULL TABLES FROM d1" | head -1)" "^t[[:space:]]"
+denied "mcp: SHOW COLUMNS FROM a restricted PFS table still refused" "$(mcp "USE performance_schema; SHOW COLUMNS FROM threads")" "mcp.deny_system_schemas"
+denied "mcp: first FROM of SHOW COLUMNS stays a table position before a db operand" "$(mcp "USE performance_schema; SHOW COLUMNS FROM threads FROM d1")" "mcp.deny_system_schemas"
+denied "mcp: SHOW TRIGGERS WHERE subquery after the db operand still refused" "$(mcp "USE performance_schema; SHOW TRIGGERS FROM d1 WHERE (SELECT COUNT(*) FROM threads) > 0")" "mcp.deny_system_schemas"
+denied "mcp: SHOW INDEX WHERE subquery after the db operand still refused" "$(mcp "USE performance_schema; SHOW INDEX IN t FROM d1 WHERE (SELECT COUNT(*) FROM threads) > 0")" "mcp.deny_system_schemas"
+sql "GRANT FILE ON *.* TO mcp@'%'" >/dev/null
+denied "mcp: GBK 0x5C trail byte cannot hide LOAD_FILE from read_only" "$(mcp "SET NAMES gbk; SELECT $(printf '\047\340\134\134\047\047, LOAD_FILE(\047/etc/hostname\047)')")" "mcp.read_only"
+expect "mcp: pure-ASCII SET NAMES utf8mb4 recovers from gbk on same connection" "$(mcp "SET NAMES gbk; SET NAMES utf8mb4; SELECT 1")" "^1$"
+# MCP clients talk utf8mb4 only: a statement the client sends under any other charset is
+# refused, pure ASCII included, but for the SET NAMES utf8mb4 that recovers the session.
+denied "mcp: pure-ASCII client statement under latin1 refused" "$(mcp "SET NAMES latin1; SELECT 1")" "mcp.read_only"
+expect "mcp: utf8mb3 is accepted (command-service sessions are created with it)" "$(mcp "SET NAMES utf8mb3; SELECT 1")" "^1$"
+denied "mcp: only SET NAMES utf8mb4 is accepted as recovery" "$(mcp "SET NAMES latin1; SET NAMES utf8mb3")" "mcp.read_only"
+expect "mcp: SET NAMES utf8mb4 recovers from latin1 on same connection" "$(mcp "SET NAMES latin1; SET NAMES utf8mb4; SELECT 1")" "^1$"
+expect "mcp: tool pack routines (PREPARE/EXECUTE inside, any creation charset) still run" "$(mcp "CALL mysql_mcp.list_tables('d1')")" "^t	"
+# A client charset whose ASCII range was not measured against utf8mb4's lexing: swe7 reads
+# @ [ \ ] ^ ` { | } ~ as letters, so even pure-ASCII text is not lexed as the scan reads it.
+# Every statement is refused but the SET NAMES utf8mb4 that recovers the session.
+denied "mcp: any statement is refused under swe7" "$(mcp "SET NAMES swe7; SELECT 1")" "mcp.read_only"
+denied "mcp: swe7 cannot make ~WHERE an alias to hide a PFS table" "$(mcp "USE performance_schema; SET NAMES swe7; SELECT COUNT(*) FROM global_status ~WHERE, threads")" "mcp.read_only"
+expect "mcp: SET NAMES utf8mb4 recovers from swe7 on same connection" "$(mcp "SET NAMES swe7; SET NAMES utf8mb4; SELECT 1")" "^1$"
+# '@' ends a word on the server: SET@@global is SET GLOBAL, (SELECT@a:=... is a subquery.
+denied "mcp: SET@@global is SET GLOBAL" "$(mcp "SET@@global.max_connections=151")" "mcp.read_only"
+denied "mcp: SET@@persist is SET PERSIST" "$(mcp "SET@@persist.max_connections=151")" "mcp.read_only"
+denied "mcp: (SELECT@var:= is a subquery the schema rules cannot see" "$(mcp "DO (SELECT@a:=COUNT(*) FROM mysql.user)")" "mcp.deny_system_schemas"
+denied "mcp: (SELECT@var:= over an unqualified PFS table" "$(mcp "USE performance_schema; SELECT (SELECT@a:=COUNT(*) FROM threads)")" "mcp.deny_system_schemas"
+expect "mcp: SET@var and SELECT@var still work" "$(mcp "SET@a=7; SELECT@a")" "^7$"
+# A reserved word used as a table alias and written before ".column" is an identifier on
+# the server: it must not end the table list for the scan.
+denied "mcp: reserved-word alias before a dot cannot hide a PFS table" "$(mcp 'USE performance_schema; SELECT COUNT(*) FROM (SELECT 1 a) AS `where` JOIN (SELECT 1 a) AS d ON where.a = d.a, threads')" "mcp.deny_system_schemas"
+expect "mcp: reserved-word alias before a dot still usable" "$(mcp 'USE performance_schema; SELECT where.a FROM (SELECT 7 a) AS `where`')" "^7$"
+# --- prepared statements and the charset guard ----------------------------------------------
+# A prepared statement is lexed with the charset in effect at PREPARE, and its text reaches
+# the guard only at EXECUTE, under the charset current then. The statement text is built in
+# a user variable from ASCII-only statements (CONCAT of hex literals), so nothing before
+# the EXECUTE holds a non-ASCII byte. Under gbk the bytes 27 E0 5C 5C 27 27 are a complete
+# string (E0 5C is one character, 5C 27 an escaped quote) and LOAD_FILE is code; read
+# byte-wise as utf8 the string ends at the second quote and LOAD_FILE sits inside the next
+# one. Without the fix both statements below run (LOAD_FILE returns NULL or the file: no
+# error 1290). The guard refuses prepared text holding non-ASCII bytes once the session has
+# had a client charset other than utf8.
+gbk_ps="SET @q = CONCAT('SELECT ', 0x27E05C5C2727, ', LOAD_FILE(', 0x27, '/etc/hostname', 0x27, ')')"
+denied "mcp: PREPARE under gbk, EXECUTE under utf8mb4 cannot hide LOAD_FILE" "$(mcpu "SET NAMES gbk; $gbk_ps; PREPARE s FROM @q; SET NAMES utf8mb4; EXECUTE s")" "mcp.read_only"
+denied "mcp: ... nor when only the PREPARE itself runs under gbk" "$(mcpu "$gbk_ps; SET NAMES gbk; PREPARE s FROM @q; SET NAMES utf8mb4; EXECUTE s")" "mcp.read_only"
+u_e=$(printf '\303\251')  # U+00E9 in utf8: two non-ASCII bytes, one character
+denied "mcp: after a non-utf8 charset, a non-ASCII parameter value in prepared text is refused" "$(mcpu "SET NAMES gbk; SET NAMES utf8mb4; SET @v = '$u_e'; PREPARE s FROM 'SELECT CHAR_LENGTH(?)'; EXECUTE s USING @v")" "mcp.read_only"
+expect "mcp: after a non-utf8 charset, pure-ASCII prepared statements still run" "$(mcpu "SET NAMES gbk; SET NAMES utf8mb4; PREPARE s FROM 'SELECT 7'; EXECUTE s")" "^7$"
+expect "mcp: after a non-utf8 charset, a direct non-ASCII statement under utf8mb4 still runs" "$(mcpu "SET NAMES gbk; SET NAMES utf8mb4; SELECT CHAR_LENGTH('$u_e')")" "^1$"
+expect "mcp: a utf8mb4-only session keeps non-ASCII prepared text and parameter values" "$(mcpu "SET @v = '$u_e'; PREPARE s FROM 'SELECT CHAR_LENGTH(?), CHAR_LENGTH(''$u_e$u_e'')'; EXECUTE s USING @v")" "^1[[:space:]]2$"
+# The binary protocol: COM_STMT_PREPARE raises no statement event at all, COM_STMT_EXECUTE one
+# with the stored text. The mysql client cannot send them, so Python's connector does.
+# Prints the error number of the gbk-prepared statement's execution (1290 expected; "ran"
+# without the fix), then that a utf8mb4-only session still executes non-ASCII text and
+# parameter values.
+binary_ps=$(docker run --rm --network "container:$CNAME" python:3.12-slim sh -c "pip install -q --disable-pip-version-check --root-user-action=ignore mysql-connector-python==26.7.0 >/dev/null 2>&1 && python -c \"
+import mysql.connector
+def run(names_before, text, names_after, params=()):
+    c = mysql.connector.connect(host='127.0.0.1', user='mcp', password='mcppass1', use_pure=True, charset='utf8mb4')
+    def q(s):
+        cur = c.cursor(); cur.execute(s); cur.close()
+    try:
+        if names_before: q('SET NAMES ' + names_before)
+        p = c.cmd_stmt_prepare(text)
+        if names_after: q('SET NAMES ' + names_after)
+        c.cmd_stmt_execute(p['statement_id'], data=params, parameters=p['parameters'])
+        return 'ran'
+    except mysql.connector.Error as e:
+        return str(e.errno)
+    finally:
+        try: c.close()
+        except Exception: pass
+out = [run('gbk', b'SELECT \\x27\\xe0\\x5c\\x5c\\x27\\x27 AS a, LOAD_FILE(\\x27/etc/hostname\\x27) AS b', 'utf8mb4')]
+out.append(run('gbk', b'SELECT 7', 'utf8mb4'))
+out.append(run(None, b'SELECT \\x27\\xc3\\xa9\\x27 AS a', None))
+out.append(run(None, b'SELECT CHAR_LENGTH(?) AS a', None, (b'\\xc3\\xa9'.decode(),)))
+print(*out)
+\"" 2>&1 | tail -1)
+expect "mcp: binary protocol: gbk-prepared text refused under utf8mb4; ASCII and utf8mb4-only text run" "$binary_ps" "^1290 ran ran ran$"
+sql "REVOKE FILE ON *.* FROM mcp@'%'" >/dev/null
+# LC-3: a version-skipped executable comment hides its body (x WHERE) but not the table
+# reference outside it; the scanner skips the body like the server and still sees it.
+denied "mcp: version-skipped comment over a qualified PFS table (LC-3)" "$(mcp "SELECT COUNT(*) FROM /*!999999 x WHERE */ performance_schema.threads")" "mcp.deny_system_schemas"
+denied "mcp: version-skipped comment over an unqualified PFS table (LC-3)" "$(mcp "USE performance_schema; SELECT COUNT(*) FROM /*!999999 x WHERE */ threads")" "mcp.deny_system_schemas"
+# R3 scanner-bypass regressions (live-verified valid SQL; guard-less mcp execution reads PFS
+# cleanly because mcp has SELECT on d1.* and SELECT ON performance_schema.*).
+denied "mcp: GROUP BY WITH ROLLUP fake CTE scope cannot hide PFS table" "$(mcp "USE performance_schema; SELECT i, COUNT(*) FROM d1.t GROUP BY i WITH ROLLUP WINDOW w AS (ORDER BY i), threads AS (ORDER BY i) UNION ALL SELECT PROCESSLIST_INFO, 1 FROM threads")" "mcp.deny_system_schemas"
+denied "mcp: trailing-dot decimal 1. cannot hide FROM after dot" "$(mcp "USE performance_schema; SELECT PROCESSLIST_INFO, 1. FROM threads")" "mcp.deny_system_schemas"
+denied "mcp: VALUES() function in ON keeps table-list comma arming" "$(mcp "USE performance_schema; SELECT PROCESSLIST_INFO FROM d1.t a JOIN d1.t b ON VALUES(a.i) IS NULL, threads")" "mcp.deny_system_schemas"
+denied "mcp: skipped version comment one-level nesting cannot leak alias body" "$(mcp "USE performance_schema; SELECT PROCESSLIST_INFO FROM /*!999999 /* */ d1.t AS performance_schema WHERE */ performance_schema.threads")" "mcp.deny_system_schemas"
+# R4 marker boundary: 6th digit '1' not followed by whitespace -> version 80000 executes body.
+denied "mcp: version marker 6th digit without space must not skip executed PFS body" "$(mcp "SELECT /*!800001, PROCESSLIST_INFO FROM performance_schema.threads */")" "mcp.deny_system_schemas"
+# CTE names compare case-sensitively at lctn=0: `THREADS` CTE does not shadow physical threads.
+denied "mcp: CTE name case mismatch cannot hide physical PFS table (lctn=0)" "$(mcp 'USE performance_schema; WITH `THREADS` AS (SELECT 1) SELECT PROCESSLIST_INFO FROM threads')" "mcp.deny_system_schemas"
+# Trailing ORDER BY / LIMIT on parenthesized query expressions: item/limit commas are
+# not table-list commas (pure constant derived selects read no table, no grant mask).
+expect "mcp: parenthesized query ORDER BY comma allowed under USE performance_schema" "$(mcp "USE performance_schema; SELECT * FROM ((SELECT 1, 2) ORDER BY 1, 2) q")" "^1[[:space:]]2$"
+expect "mcp: parenthesized query LIMIT comma allowed under USE performance_schema" "$(mcp "USE performance_schema; SELECT * FROM ((SELECT 1, 2) LIMIT 0, 1) q")" "^1[[:space:]]2$"
+denied "mcp: word op DIV VALUES in ON cannot disarm table comma" "$(mcp "USE performance_schema; SELECT COUNT(*) FROM performance_schema.global_status a JOIN performance_schema.global_status b ON 1 DIV VALUES(a.VARIABLE_VALUE) IS NULL, threads")" "mcp.deny_system_schemas"
+denied "mcp: read_only skips future comment before routing CALL" "$(mcp "/*!999999 CALL mysql_mcp.x */ CALL d1.nonexistent_outside_r7_xyz()")" "mcp.read_only"
+denied "mcp: nested executing /*! shares single close state" "$(mcp "SELECT 1 /*!80000 /*!80000 UNION SELECT PROCESSLIST_INFO FROM performance_schema.threads */")" "mcp.deny_system_schemas"
+denied "mcp: control byte after -- starts line comment" "$(mcp $'SELECT 1 FROM --\001 d1.t AS performance_schema WHERE\nperformance_schema.threads')" "mcp.deny_system_schemas"
+# MariaDB /*M! ... */ is an ordinary comment on MySQL: a fake alias/WHERE inside its body
+# must not unlock a following qualified PFS reference (mcp has SELECT on PFS and d1).
+denied "mcp: MariaDB comment fake alias cannot bypass PFS scan" "$(mcp "USE d1; SELECT PROCESSLIST_INFO FROM /*M! d1.t AS performance_schema WHERE */ performance_schema.threads")" "mcp.deny_system_schemas"
+# TRUNCATE is nonreserved (ident_keyword): a select-list alias named truncate is not DML.
+expect "mcp: TRUNCATE keyword as column alias allowed" "$(mcp "USE performance_schema; SELECT 1 AS truncate, 2")" "^1[[:space:]]2$"
+# LC-5/LC-6: an ODBC { OJ ... } escape and dotted reserved-word column names are seen
+# through; the PFS table beside them is still a table reference.
+denied "mcp: ODBC { OJ ... } escape over a qualified PFS table (LC-5)" "$(mcp "SELECT COUNT(*) FROM { OJ performance_schema.events_statements_history_long }")" "mcp.deny_system_schemas"
+denied "mcp: unqualified ODBC { OJ ... } escape over a PFS table (LC-5)" "$(mcp "USE performance_schema; SELECT SQL_TEXT FROM { OJ events_statements_history_long } WHERE SQL_TEXT LIKE 'none'")" "mcp.deny_system_schemas"
+denied "mcp: ODBC { OJ ... } with a parenthesized inner table (LC-5)" "$(mcp "USE performance_schema; SELECT COUNT(*) FROM { OJ (events_statements_history_long) LEFT OUTER JOIN global_status ON 1=0 }")" "mcp.deny_system_schemas"
+denied "mcp: dotted reserved-word name beside a qualified PFS table (LC-5/LC-6)" "$(mcp 'SELECT * FROM (SELECT 1 AS `order`) a JOIN d1.t b ON a.order = 1, performance_schema.threads')" "mcp.deny_system_schemas"
+denied "mcp: dotted reserved-word name over a qualified PFS table (LC-6)" "$(mcp 'SELECT a.with FROM performance_schema.threads JOIN (SELECT 1 AS `with`) a')" "mcp.deny_system_schemas"
+# LC-7: a set operation inside a parenthesized factor or an IN subquery is a table context.
+denied "mcp: UNION inside a parenthesized table factor (LC-7)" "$(mcp "SELECT COUNT(*) FROM ((SELECT 1 AS a) UNION SELECT THREAD_ID FROM performance_schema.threads LIMIT 1) u")" "mcp.deny_system_schemas"
+denied "mcp: UNION inside an IN subquery (LC-7)" "$(mcp "SELECT COUNT(*) FROM (SELECT 1 AS x) q WHERE x IN ((SELECT 1) UNION SELECT THREAD_ID FROM performance_schema.threads)")" "mcp.deny_system_schemas"
+denied "mcp: unqualified UNION inside a parenthesized table factor (LC-7)" "$(mcp "USE performance_schema; SELECT COUNT(*) FROM ((SELECT 1 AS a) UNION SELECT THREAD_ID FROM threads LIMIT 1) u")" "mcp.deny_system_schemas"
+# Positive controls: an ordinary implicit alias and the version-skipped comment still
+# allow what they must; the implicit-alias column spelling is denied fail closed too.
+denied "mcp: implicit-alias performance_schema column denied fail-closed" "$(mcp "USE performance_schema; SELECT COUNT(performance_schema.VARIABLE_NAME) >= 0 FROM global_status performance_schema")" "mcp.deny_system_schemas"
+expect "mcp: implicit alias over an allow-listed PFS table still works" "$(mcp "USE performance_schema; SELECT g.VARIABLE_NAME FROM global_status g WHERE g.VARIABLE_NAME='Uptime'")" "^Uptime$"
+expect "mcp: version-skipped comment over an allow-listed PFS table" "$(mcp "SELECT COUNT(*) >= 0 FROM /*!999999 x WHERE */ performance_schema.global_status")" "^1$"
+# User variables after INTO or FROM are variables, not PFS table references.
+expect "mcp: user variable after INTO allowed under USE performance_schema" "$(mcp "USE performance_schema; SELECT 1 INTO @n; SELECT @n")" "^1$"
+expect "mcp: user variable in PREPARE source allowed under USE performance_schema" "$(mcp "USE performance_schema; SET @sql = 'SELECT 1'; PREPARE s FROM @sql; EXECUTE s; DEALLOCATE PREPARE s")" "^1$"
+# Cross-schema PREPARE/EXECUTE: a prepared read of a restricted PFS table is refused even
+# when it runs after USE d1 (error 1290 under the guard, live-verified on 8.4.11), while a
+# prepared constant read runs free. mcp holds SELECT ON performance_schema.* here, so a
+# guard failure would return a real row rather than error 1142 and fail the check loudly.
+denied "mcp: cross-schema PREPARE of a restricted PFS read denied" "$(mcp "USE performance_schema; PREPARE s_pfs_x FROM 'SELECT SQL_TEXT FROM events_statements_history LIMIT 1'; USE d1; EXECUTE s_pfs_x;")" "mcp.deny_system_schemas"
+expect "mcp: cross-schema PREPARE of a constant read allowed" "$(mcp "USE performance_schema; PREPARE s_pfs_pos FROM 'SELECT 1 AS n'; USE d1; EXECUTE s_pfs_pos;")" "^1$"
 
 # --- other accounts are not affected ---------------------------------------------------------
 expect "app (no MCP_USER) may write" "$(as app apppass1 "INSERT INTO d1.t VALUES (7); DELETE FROM d1.t WHERE i = 7; SELECT 'ok'")" "^ok$"
@@ -130,6 +410,25 @@ expect "SET GLOBAL mcp.read_only = ON" "$(sql "SET GLOBAL mcp.read_only = ON")" 
 expect "read_only is ON again" "$(sql "SELECT @@mcp.read_only")" "^1$"
 sql "DELETE FROM d1.t WHERE i = 2" >/dev/null
 
+# --- CodeRabbit round 2: LC-4 write statements over Performance Schema -----------------------
+# The read_only check runs before the PFS text scan, so these writes reach the scan only
+# with mcp.read_only OFF. mcp has SELECT only on performance_schema.*, so even a guard
+# failure returns ERROR 1142 (privilege), never ERROR 1290: the denied checks fail and no
+# PFS table is written (live-verified on 8.4.11). The window is closed immediately and
+# the restoration is proven; cleanup() restores read_only on any abort inside it.
+sql "SET GLOBAL mcp.read_only = OFF" >/dev/null
+denied "mcp: TRUNCATE over a PFS table with read_only OFF (LC-4)" "$(mcp "TRUNCATE performance_schema.events_statements_history")" "mcp.deny_system_schemas"
+denied "mcp: TRUNCATE TABLE over a PFS table with read_only OFF (LC-4)" "$(mcp "TRUNCATE TABLE performance_schema.events_statements_history")" "mcp.deny_system_schemas"
+denied "mcp: UPDATE LOW_PRIORITY IGNORE over a PFS table with read_only OFF (LC-4)" "$(mcp "UPDATE LOW_PRIORITY IGNORE performance_schema.setup_consumers SET enabled = enabled WHERE 0")" "mcp.deny_system_schemas"
+denied "mcp: INSERT over a PFS table with read_only OFF (LC-4)" "$(mcp "INSERT performance_schema.setup_actors VALUES ('wa_lc4', '%', '%', 'YES', 'YES')")" "mcp.deny_system_schemas"
+# Same window: with mcp.read_only OFF the prepared-statement charset rule is reported by
+# mcp.deny_system_schemas. Under gbk the text is SELECT '<one string>', COUNT(*) FROM
+# performance_schema.threads; read as utf8 the table name sits inside a string. mcp still
+# holds SELECT ON performance_schema.* here, so a guard failure returns a row.
+denied "mcp: PREPARE under gbk, EXECUTE under utf8mb4 cannot hide a PFS read (read_only OFF)" "$(mcpu "SET NAMES gbk; SET @q = CONCAT('SELECT ', 0x27E05C5C2727, ', COUNT(*) FROM performance_schema.threads'); PREPARE s FROM @q; SET NAMES utf8mb4; EXECUTE s")" "mcp.deny_system_schemas"
+sql "SET GLOBAL mcp.read_only = ON" >/dev/null
+expect "mcp.read_only restored after LC-4 checks" "$(mcp "SELECT @@mcp.read_only")" "^1$"
+
 expect "SET GLOBAL mcp.allowed_schemas" "$(sql "SET GLOBAL mcp.allowed_schemas = ' d1 , other'")" "^$"
 denied "mcp: schema outside allowed_schemas" "$(mcp "SELECT * FROM d2.t")" "mcp.allowed_schemas"
 expect "mcp: schema in allowed_schemas" "$(mcp "SELECT COUNT(*) FROM d1.t")" "^1$"
@@ -141,7 +440,21 @@ expect "mcp: allowed_schemas cleared" "$(mcp "SELECT COUNT(*) FROM d2.t")" "^0$"
 
 sql "SET GLOBAL mcp.deny_system_schemas = OFF" >/dev/null
 expect "mcp: mysql schema with deny_system_schemas OFF" "$(mcp "SELECT COUNT(*) > 0 FROM mysql.user")" "^1$"
+expect "mcp: statement history with deny_system_schemas OFF" "$(mcp "SELECT COUNT(*) >= 0 FROM performance_schema.events_statements_current")" "^1$"
 sql "SET GLOBAL mcp.deny_system_schemas = ON" >/dev/null
+# sys is denied as a schema, also for its views over Performance Schema tables. The account
+# holds SELECT on performance_schema.* here and gets sys for these checks, so a refusal can
+# only come from the guard.
+sql "GRANT SELECT, EXECUTE ON sys.* TO mcp@'%'" >/dev/null
+denied "mcp: sys.processlist (a view over performance_schema.threads)" "$(mcp "SELECT COUNT(*) FROM sys.processlist")" "mcp.deny_system_schemas"
+denied "mcp: sys.session_ssl_status (a view over performance_schema.status_by_thread)" "$(mcp "SELECT COUNT(*) FROM sys.session_ssl_status")" "mcp.deny_system_schemas"
+denied "mcp: sys view through a derived table" "$(mcp "SELECT COUNT(*) FROM (SELECT * FROM sys.x\$processlist) d")" "mcp.deny_system_schemas"
+denied "mcp: a sys function (sys.ps_thread_stack)" "$(mcp "SELECT sys.ps_thread_stack(1, FALSE)")" "mcp.deny_system_schemas"
+denied "mcp: any statement while sys is the current schema" "$(mcp "USE sys; SELECT 1")" "mcp.deny_system_schemas"
+denied "mcp: unqualified sys view while sys is the current schema" "$(mcp "USE sys; SELECT COUNT(*) FROM processlist")" "mcp.deny_system_schemas"
+expect "mcp: USE leaves sys again" "$(mcp "USE sys; USE d1; SELECT 1")" "^1$"
+sql "REVOKE SELECT, EXECUTE ON sys.* FROM mcp@'%'" >/dev/null
+sql "REVOKE SELECT ON performance_schema.* FROM mcp@'%'" >/dev/null
 
 # --- views, stored functions, multi-statement packets (RFC 0001 §5.2 item 7, Q3) --------------
 # The schema rules see the base tables of a statement, through views too. Statements of a
@@ -158,7 +471,7 @@ out="$out$(printf 'DELIMITER $$\nCREATE FUNCTION d1.f_read_d2() RETURNS INT READ
 out="$out$(sql "CREATE SQL SECURITY DEFINER VIEW d1.v_f AS SELECT d1.f_read_d2() AS x")"
 expect "view fixtures" "$out" "^$"
 # packet SQL: run SQL as one COM_QUERY packet (a multi-statement packet if it has several).
-packet() { printf 'DELIMITER ~~\n%s~~\n' "$1" | docker exec -i "$CNAME" mysql -h127.0.0.1 -umcp -pmcppass1 -N --batch 2>&1 | grep -v "Using a password"; }
+packet() { printf 'DELIMITER ~~\n%s~~\n' "$1" | docker exec -i "$CNAME" mysql --default-character-set=utf8mb4 -h127.0.0.1 -umcp -pmcppass1 -N --batch 2>&1 | grep -v "Using a password"; }
 denied "view in d1 over mysql.user (deny_system_schemas)" "$(mcp "SELECT COUNT(*) FROM d1.v_sys")" "mcp.deny_system_schemas"
 sql "SET GLOBAL mcp.allowed_schemas = 'd1'" >/dev/null
 denied "view in an allowed schema over another schema" "$(mcp "SELECT * FROM d1.v_d2")" "mcp.allowed_schemas"
@@ -243,15 +556,313 @@ expect "mcp: session max_execution_time set at connect" "$(mcp "SELECT @@max_exe
 expect "mcp: lowering it is allowed" "$(mcp "SET SESSION max_execution_time = 500; SELECT @@max_execution_time")" "^500$"
 denied "mcp: SET max_execution_time = 0" "$(mcp "SET SESSION max_execution_time = 0")" "mcp.max_execution_time_ms"
 denied "mcp: SET max_execution_time above the limit" "$(mcp "SET @@max_execution_time = 5000")" "mcp.max_execution_time_ms"
+denied "mcp: SET@@max_execution_time = 0 (no space)" "$(mcp "SET@@max_execution_time=0")" "mcp.max_execution_time_ms"
+denied "mcp: SET \`max_execution_time\` = 0 (quoted name)" "$(mcp 'SET `max_execution_time` = 0')" "mcp.max_execution_time_ms"
+denied "mcp: SET @@session.\`max_execution_time\` = 0" "$(mcp 'SET @@session.`max_execution_time` = 0')" "mcp.max_execution_time_ms"
+denied "mcp: SET @@\`max_execution_time\` = 0" "$(mcp 'SET @@`max_execution_time` = 0')" "mcp.max_execution_time_ms"
+expect "mcp: quoted name, lowering is allowed" "$(mcp 'SET `max_execution_time` = 500; SELECT @@max_execution_time')" "^500$"
+# The charset guard protects every text check, not only mcp.read_only and
+# mcp.deny_system_schemas: with both off, latin1's 0xA0 (whitespace to the server, a word
+# character to the scan) must not hide the assignment from the time floor. The statement
+# goes in on stdin (docker exec replaces a lone 0xA0 in an argument with U+FFFD) and the
+# refusal echoes it, 0xA0 included, so the output is read with grep -a.
+tf_ro=$(sql "SELECT @@GLOBAL.mcp.read_only"); tf_ds=$(sql "SELECT @@GLOBAL.mcp.deny_system_schemas")
+sql "SET GLOBAL mcp.read_only = OFF; SET GLOBAL mcp.deny_system_schemas = OFF" >/dev/null
+denied "mcp: latin1 0xA0 cannot hide SET max_execution_time from the floor (read_only, deny_system_schemas off)" "$(printf 'SET NAMES latin1; SET max_execution_time\240=0;\n' | docker exec -i "$CNAME" mysql --default-character-set=utf8mb4 -h127.0.0.1 -umcp -pmcppass1 -N --batch 2>&1 | grep -a -v "Using a password")" "mcp.max_execution_time_ms"
+denied "mcp: pure-ASCII client statements under latin1 are refused too (utf8mb4 only)" "$(mcp "SET NAMES latin1; SELECT @@max_execution_time")" "mcp.max_execution_time_ms"
+expect "mcp: SET NAMES utf8mb4 recovers from latin1 with only the floor on" "$(mcp "SET NAMES latin1; SET NAMES utf8mb4; SELECT @@max_execution_time")" "^1000$"
+sql "SET GLOBAL mcp.read_only = $tf_ro; SET GLOBAL mcp.deny_system_schemas = $tf_ds" >/dev/null
 denied "mcp: MAX_EXECUTION_TIME(0) hint" "$(mcp "SELECT /*+ MAX_EXECUTION_TIME(0) */ COUNT(*) FROM d1.t")" "mcp.max_execution_time_ms"
 denied "mcp: SET_VAR(max_execution_time=0) hint" "$(mcp "SELECT /*+ SET_VAR(max_execution_time=0) */ COUNT(*) FROM d1.t")" "mcp.max_execution_time_ms"
 start=$(date +%s)
 slept=$(mcp "SELECT SLEEP(5) FROM d1.t")
 took=$(($(date +%s) - start))
-# Interrupted by the time limit: SLEEP() alone returns 1; reading a table, as here, the
-# statement fails with 3024 (ER_QUERY_TIMEOUT). Either way it must not run 5s.
-if [ "$took" -le 3 ] && { [ "$slept" = 1 ] || printf '%s' "$slept" | grep -q '^ERROR 3024 '; }; then ok "mcp: a 5s SELECT is stopped by the 1s limit (${took}s)"; else bad "mcp: time limit enforced" "took ${took}s, result '$slept'"; fi
+# The server timer reports 3024 or an interrupted SLEEP result; the watchdog reports 1317.
+if [ "$took" -le 3 ] && { [ "$slept" = 1 ] || printf '%s' "$slept" | grep -Eq '^ERROR (1317|3024) '; }; then ok "mcp: a 5s SELECT is stopped by the 1s limit (${took}s)"; else bad "mcp: time limit enforced" "took ${took}s, result '$slept'"; fi
+start=$(date +%s)
+do_slept=$(mcp "DO SLEEP(5)")
+took=$(($(date +%s) - start))
+# DO has no result set, and an interrupted DO SLEEP can complete with empty output.
+if [ "$took" -le 3 ] && { [ -z "$do_slept" ] || printf '%s' "$do_slept" | grep -Eq '^ERROR (1317|3024) '; }; then ok "mcp: a 5s DO is stopped by the 1s watchdog (${took}s)"; else bad "mcp: DO time limit enforced" "took ${took}s, result '$do_slept'"; fi
+expect "mcp: no timed-out DO left running" "$(sql "SELECT COUNT(*) FROM performance_schema.processlist WHERE USER='mcp' AND INFO LIKE 'DO SLEEP(5)%'")" "^0$"
+# A 12,000-item constant list exercises the scanner's token loop under the 1 s floor: it
+# must finish in well under 5 s wall, as exactly one row of 12,000 tab-separated fields,
+# with no error. The floor is still 1000 here (set above, reset only in the stress
+# section below), and a new mcp connection takes it at connect.
+q=$(awk 'BEGIN { printf "SELECT "; for (i = 0; i < 12000; i++) printf (i ? ",1" : "1"); printf "\n" }')
+start=$(date +%s)
+out=$(mcp "$q")
+took=$(($(date +%s) - start))
+if [ "$took" -lt 5 ] && [ "$(printf '%s\n' "$out" | grep -c '[^[:space:]]')" = 1 ] && ! printf '%s\n' "$out" | grep -q 'ERROR' && [ "$(printf '%s\n' "$out" | head -1 | awk -F'\t' '{print NF}')" = 12000 ]; then
+	ok "mcp: 12000-item constant list under the 1s floor finishes in <5s (${took}s)"
+else
+	bad "mcp: 12000-item constant list under the 1s floor" "took ${took}s, got: $(printf '%s' "$out" | head -c 200)"
+fi
 expect "app (no MCP_USER) keeps max_execution_time 0" "$(as app apppass1 "SELECT @@max_execution_time")" "^0$"
+# --- PREPARE/EXECUTE must not orphan a watchdog ticket (maintainer item 1, CodeRabbit F1) ----
+# A SQL-level EXECUTE raises a top-level START for itself and a second one for the
+# prepared statement. If the inner registration overwrote the outer's, the orphaned
+# entry fired at its deadline and then every 5 s, killing whatever the session ran at
+# that moment - forever, the session disconnected included. ONE streaming connection
+# spans PREPARE/EXECUTE/DEALLOCATE, the phase-1 marker, the client-side 7 s wait and
+# the 15-statement burst: an orphaned ticket retains THIS connection's id, so its
+# recurring KILLs land on the burst (ERROR 1317 mid-stream). CONNECTION_ID() printed
+# at both ends proves the burst ran on the same connection that ran PREPARE — a
+# second connection would hide the bug. --force keeps the client going after an error.
+f1_out=$(mktemp)
+{
+	printf 'SELECT CONNECTION_ID();\n'
+	printf "PREPARE s FROM 'SELECT 1 INTO @x';\nEXECUTE s;\nDEALLOCATE PREPARE s;\nSELECT 'phase1_done';\n"
+	sleep 7  # an orphaned (buggy) entry fires at its 1 s deadline, then re-kills every 5 s
+	printf 'SELECT CONNECTION_ID();\n'
+	yes 'SELECT SLEEP(0.4);' | head -15
+	printf "SELECT 'phase2_done';\n"
+} | docker exec -i "$CNAME" mysql --default-character-set=utf8mb4 -h127.0.0.1 -umcp -pmcppass1 -N --batch --force >"$f1_out" 2>&1
+# The client's "Using a password" warning rides stderr into the file: filter it before
+# extracting, or it would be mistaken for the first result row.
+phase1_cid=$(grep -v 'Using a password' "$f1_out" | sed -n '1p')
+phase2_cid=$(grep -v 'Using a password' "$f1_out" | sed -n '/^phase1_done$/{n;p;}')
+expect "mcp: PREPARE/EXECUTE burst phase 1 ran on a connection" "$phase1_cid" '^[0-9]+$'
+expect "mcp: PREPARE/EXECUTE burst ran on the SAME connection (ids equal)" "$phase2_cid" "^${phase1_cid:-none}$"
+if awk '/^phase1_done$/{p1=NR} /^phase2_done$/{p2=NR} END{exit !(p1 && p2 && p1<p2)}' "$f1_out"; then
+	ok "mcp: both phase markers present and ordered"
+else
+	bad "mcp: both phase markers present and ordered" "got: $(head -c 200 "$f1_out")"
+fi
+# SELECT SLEEP() returns 0: fifteen "0" rows and no error means no orphan re-killed one.
+if [ "$(grep -cx '^0$' "$f1_out")" = 15 ] && ! grep -q '^ERROR' "$f1_out"; then
+	ok "mcp: PREPARE/EXECUTE leaves no orphaned watchdog ticket"
+else
+	bad "mcp: PREPARE/EXECUTE leaves no orphaned watchdog ticket" "got: $(head -c 200 "$f1_out")"
+fi
+rm -f "$f1_out"
+# --- inner-end/outer-end ordering: the ticket belongs to the outermost statement, and
+# the session comes out of a killed EXECUTE cleanly watchable. One connection: EXECUTE
+# of a 2 s prepared statement under the 1 s floor (killed at the floor), then a 3 s
+# SELECT (killed at its own floor), then a fast statement that must run free. A leaked
+# or double-removed ticket breaks the last two steps; the inner end of the prepared
+# statement must not unregister the outer EXECUTE's deadline while it runs.
+start=$(date +%s)
+ordered=$(docker exec -i "$CNAME" mysql --default-character-set=utf8mb4 -h127.0.0.1 -umcp -pmcppass1 -N --batch --force -e "PREPARE s FROM 'SELECT SLEEP(2)'; EXECUTE s; DEALLOCATE PREPARE s; SELECT SLEEP(3); SELECT 'done'" 2>&1 | grep -v "Using a password")
+took=$(($(date +%s) - start))
+# An interrupted SLEEP can return the row 1 instead of an error; count either.
+kills=$(printf '%s\n' "$ordered" | grep -Ec 'ERROR (1317|3024)|^1$')
+if [ "$took" -le 8 ] && [ "$kills" -ge 2 ] && printf '%s\n' "$ordered" | grep -q '^done$'; then
+	ok "mcp: EXECUTE ordering: both timed statements killed, session still usable (${took}s)"
+else
+	bad "mcp: EXECUTE ordering: both timed statements killed, session still usable" "took ${took}s got: $(printf '%s' "$ordered" | head -c 200)"
+fi
+# --- nested EXECUTEs share the outermost statement's deadline ---------------------------------
+# Each EXECUTE inside a stored procedure is followed by a top-level start for the prepared
+# statement while the CALL is open. Those must count as nested: if one were taken for a
+# new client statement it would replace the CALL's ticket and restart its deadline, and
+# this CALL (five 0.8 s statements, each under the 1 s floor) would run its full 4 s.
+# The statements are SELECTs so that the KILL ends the CALL with error 1317 (an interrupted
+# DO SLEEP just returns, and the procedure would go on). SQL SECURITY INVOKER, as the tool
+# pack's procedures are: inside a DEFINER procedure the session runs as the definer and
+# the server refuses the MCP account's KILL (error 1095).
+out=$(printf 'DELIMITER $$\nCREATE PROCEDURE mysql_mcp.zz_guard_test_slow() SQL SECURITY INVOKER BEGIN PREPARE zz_s FROM \047SELECT COUNT(*) INTO @zz_n FROM d1.t WHERE SLEEP(0.8) = 0\047; EXECUTE zz_s; EXECUTE zz_s; EXECUTE zz_s; EXECUTE zz_s; EXECUTE zz_s; DEALLOCATE PREPARE zz_s; END$$\n' |
+	docker exec -i "$CNAME" mysql -h127.0.0.1 -uroot -ptestpass 2>&1 | grep -v "Using a password")
+expect "nested EXECUTE fixture" "$out" "^$"
+start=$(date +%s)
+nested_out=$(mcp "CALL mysql_mcp.zz_guard_test_slow()")
+took=$(($(date +%s) - start))
+if [ "$took" -le 2 ] && printf '%s' "$nested_out" | grep -Eq '^ERROR (1317|3024) '; then ok "mcp: EXECUTEs inside a CALL do not restart its deadline (stopped in ${took}s)"; else bad "mcp: EXECUTEs inside a CALL do not restart its deadline" "took ${took}s, out='$nested_out'"; fi
+sql "DROP PROCEDURE mysql_mcp.zz_guard_test_slow" >/dev/null
+# --- a statement start whose end never comes must not orphan the ticket (test-only hook) ------
+# The server raises no STATUS_END for an accepted start when another audit consumer refuses
+# the same start event, nor on some early returns. The guard then held nesting at 1 and
+# the ticket forever: every later statement of the connection counted as nested (never
+# registered), and the stale ticket sent KILL QUERY at it every 5 s. Test builds
+# (MCP_GUARD_TEST_HOOKS) have mcp.test_drop_statement_end, which makes the guard ignore
+# the end events of MCP sessions. ONE connection, fed through a FIFO: two statements lose
+# their ends, the hook is switched off, then a 6.4 s burst of 0.4 s statements must run
+# without one being killed (the orphan fired at 1 s and every 5 s after), and a DO SLEEP(4)
+# must be stopped at the 1 s floor again (nothing was registered while nesting was stuck).
+if has_test_hook test_drop_statement_end; then
+	orph_dir=$(mktemp -d)
+	mkfifo "$orph_dir/in"
+	docker exec -i "$CNAME" mysql --default-character-set=utf8mb4 -h127.0.0.1 -umcp -pmcppass1 -N --batch --force --unbuffered <"$orph_dir/in" >"$orph_dir/out" 2>&1 &
+	orph=$!
+	exec 4>"$orph_dir/in"
+	sql "SET GLOBAL mcp.test_drop_statement_end = ON" >/dev/null
+	printf "SELECT CONNECTION_ID();\nSELECT 'orphaned';\n" >&4
+	for _ in $(seq 1 50); do grep -q '^orphaned$' "$orph_dir/out" && break; sleep 0.2; done
+	sql "SET GLOBAL mcp.test_drop_statement_end = OFF" >/dev/null
+	{ yes 'SELECT SLEEP(0.4);' | head -16; printf "SELECT 'burst_done';\n"; } >&4
+	for _ in $(seq 1 100); do grep -q '^burst_done$' "$orph_dir/out" && break; sleep 0.2; done
+	start=$(date +%s)
+	printf "DO SLEEP(4);\nSELECT 'end';\n" >&4
+	exec 4>&-
+	wait "$orph"
+	took=$(($(date +%s) - start))
+	if awk '/^orphaned$/{a=NR} /^burst_done$/{b=NR} /^end$/{c=NR} END{exit !(a && b && c && a<b && b<c)}' "$orph_dir/out"; then
+		ok "lost statement end: the connection ran every phase"
+	else
+		bad "lost statement end: the connection ran every phase" "got: $(head -c 200 "$orph_dir/out")"
+	fi
+	# SELECT SLEEP() returns 0; a killed one returns 1 or an error.
+	if [ "$(grep -cx '0' "$orph_dir/out")" = 16 ] && ! grep -q '^ERROR' "$orph_dir/out"; then
+		ok "lost statement end: no stale ticket kills the connection's later statements"
+	else
+		bad "lost statement end: no stale ticket kills the connection's later statements" "got: $(tr '\n' ' ' <"$orph_dir/out" | head -c 200)"
+	fi
+	if [ "$took" -le 2 ]; then ok "lost statement end: later statements are watched again (DO SLEEP(4) stopped in ${took}s)"; else bad "lost statement end: later statements are watched again" "DO SLEEP(4) took ${took}s"; fi
+	rm -rf "$orph_dir"
+else
+	skip "lost statement end (3 checks)" "guard built without MCP_GUARD_TEST_HOOKS: mcp.test_drop_statement_end does not exist"
+fi
+# --- many statements expire at once (maintainer: the watchdog was never stress-run) -----------
+# 20 sessions each start DO SLEEP(90) under a raised 8 s floor. A startup barrier first
+# proves all 20 statements are active at once (slow docker exec startup or early kills
+# must not make this a false pass), then every ticket comes due and the worker kills them
+# one after another, releasing each as soon as its own kill returns (a session's cleanup
+# does not wait for the batch's LATER tickets; kills stay sequential). Statements have a
+# 90 s natural end and must all stop well inside 30 s from launch — so a watchdog that
+# cancels only the first ticket (leaving the other 19 to end naturally) cannot pass.
+# This remains stress coverage only (the time bound does not differentiate per-ticket
+# release from batch release). The 1 s floor is restored for the proxy test below.
+sql "SET GLOBAL mcp.max_execution_time_ms = 8000" >/dev/null
+start=$(date +%s)
+for _ in $(seq 1 20); do
+	docker exec -d "$CNAME" sh -c 'exec mysql --default-character-set=utf8mb4 -h127.0.0.1 -umcp -pmcppass1 -e "DO SLEEP(90)"' >/dev/null 2>&1
+done
+# Startup barrier: wait until all 20 statements are active at the same time.
+peak=0
+for _ in $(seq 1 150); do
+	peak=$(sql "SELECT COUNT(*) FROM performance_schema.processlist WHERE USER='mcp' AND INFO LIKE 'DO SLEEP(90)%'" | tr -d '[:space:]')
+	[ "$peak" = 20 ] && break
+	sleep 0.2
+done
+expect "20 simultaneous expiries: all 20 started and coexisted" "$peak" "^20$"
+# Every ticket is now due within seconds of its start; wait for all of them to stop.
+n=1
+for _ in $(seq 1 120); do
+	n=$(sql "SELECT COUNT(*) FROM performance_schema.processlist WHERE USER='mcp' AND INFO LIKE 'DO SLEEP(90)%'" | tr -d '[:space:]')
+	[ "$n" = 0 ] && break
+	sleep 0.5
+done
+took=$(($(date +%s) - start))
+expect "20 simultaneous expiries: all stopped" "$n" "^0$"
+if [ "$took" -lt 30 ]; then ok "20 simultaneous expiries stopped within ${took}s (well before 90s natural end)"; else bad "20 simultaneous expiries stopped within ${took}s" "took too long"; fi
+sql "SET GLOBAL mcp.max_execution_time_ms = 1000" >/dev/null
+# --- F5: mcp.enabled=OFF must not disable cancellation of already-admitted work ----------------
+# The watchdog's kill session is internal: while admission is closed (an operator's
+# containment switch), the guard must still let it connect and run its KILL QUERY, or
+# an in-flight statement runs uncancellable and the worker retries every tick forever.
+# The exemption is a thread_local flag RAII-scoped to kill_query: ordinary sessions,
+# the effective-account identity gate and KILL target restrictions are unchanged. The
+# floor is raised so the 90 s statement is still in flight when admission closes; the
+# statement's natural end is 90 s out, so "gone after the poll" alone proves nothing —
+# the check bounds the wall clock: the statement must be gone within 30 s of launch,
+# well inside its 90 s natural end. F5_OFF + the cleanup trap guarantee mcp.enabled=ON
+# is restored on every exit path.
+sql "SET GLOBAL mcp.max_execution_time_ms = 8000" >/dev/null
+f5_t0=$(date +%s)
+f5_deadline=$((f5_t0 + 25))
+docker exec -d "$CNAME" sh -c 'exec mysql --default-character-set=utf8mb4 -h127.0.0.1 -umcp -pmcppass1 -e "DO SLEEP(90)"' >/dev/null 2>&1
+f5_active=0
+for _ in $(seq 1 50); do
+	f5_active=$(sql "SELECT COUNT(*) FROM performance_schema.processlist WHERE USER='mcp' AND INFO LIKE 'DO SLEEP(90)%'" | tr -d '[:space:]')
+	[ "$f5_active" -ge 1 ] 2>/dev/null && break
+	sleep 0.2
+done
+expect "mcp.enabled OFF: the in-flight DO SLEEP(90) is active before the switch" "$f5_active" "^[1-9]"
+F5_OFF=1
+sql "SET GLOBAL mcp.enabled = OFF" >/dev/null
+# The statement must still be running AFTER admission closed: a slow host that lets the
+# 8 s floor kill it before the switch must fail this test rather than false-pass it.
+f5_active_off=$(sql "SELECT COUNT(*) FROM performance_schema.processlist WHERE USER='mcp' AND INFO LIKE 'DO SLEEP(90)%'" | tr -d '[:space:]')
+# The registered ticket must still fire: the in-flight statement is killed within a
+# bounded window (the 8 s floor plus the kill round-trip; polling stops at 25 s).
+f5_stopped=1
+while [ "$(date +%s)" -lt "$f5_deadline" ]; do
+	f5_stopped=$(sql "SELECT COUNT(*) FROM performance_schema.processlist WHERE USER='mcp' AND INFO LIKE 'DO SLEEP(90)%'" | tr -d '[:space:]')
+	[ "$f5_stopped" = 0 ] && break
+	sleep 0.5
+done
+f5_took=$(($(date +%s) - f5_t0))
+if [ "$f5_active_off" -ge 1 ] 2>/dev/null && [ "$f5_stopped" = 0 ] && [ "$f5_took" -lt 30 ]; then
+	ok "mcp.enabled OFF: the in-flight DO SLEEP(90) is cancelled well before its 90 s natural end (${f5_took}s)"
+else
+	bad "mcp.enabled OFF: the in-flight statement is still cancelled" "active_after_off=$f5_active_off stopped=$f5_stopped took ${f5_took}s"
+fi
+denied "mcp.enabled OFF: a new MCP connection is refused while admission is closed" "$(mcp "SELECT 1")" "mcp.enabled"
+sql "SET GLOBAL mcp.enabled = ON" >/dev/null
+F5_OFF=0
+sql "SET GLOBAL mcp.max_execution_time_ms = 1000" >/dev/null
+expect "mcp.enabled ON again after the F5 test" "$(mcp "SELECT 1")" "^1$"
+# --- a proxy-authenticated session: the watchdog's KILL is denied 1095, logged once ----------
+# MySQL checks KILL against the target's LOGIN user. A session authenticated through a
+# proxy (login: sproxy, effective: mcpacc, an MCP account) can never be killed by the
+# kill session impersonating mcpacc: error 1095 once, logged - not retried every second
+# forever (maintainer item 5). The mapping needs check_proxy_users=ON and a plugin that
+# signals it: caching_sha2_password never does (checked against the 8.4.11 source), so
+# the fixture uses sha256_password with sha256_password_proxy_users=ON, over TLS.
+sqllocal "SET GLOBAL check_proxy_users = ON; SET GLOBAL sha256_password_proxy_users = ON"
+sqllocal "CREATE USER sproxy@'%' IDENTIFIED WITH sha256_password BY 'sproxypass1'; CREATE USER mcpacc@'%' IDENTIFIED BY 'mcpaccpass1'; GRANT SELECT ON d1.* TO mcpacc@'%'; GRANT MCP_USER ON *.* TO mcpacc@'%'; GRANT PROXY ON 'mcpacc'@'%' TO 'sproxy'@'%'"
+expect "proxy session: the effective account is the MCP one" "$(as sproxy sproxypass1 "SELECT CURRENT_USER()")" "^mcpacc@"
+# The server's error messages are German for this part: the watchdog must recognise the
+# refused KILL by number or in its own session's English, not in the global lc_messages
+# (8.4 reports no error number through the command service, so there it matched the
+# message text, "not owner of thread", and a localized server retried every second forever
+# without logging).
+sqllocal "SET GLOBAL lc_messages = 'de_DE'"
+wlog_before=$(docker logs "$CNAME" 2>&1 | grep -c 'mcp_guard: watchdog')
+start=$(date +%s)
+as sproxy sproxypass1 "DO SLEEP(3)" >/dev/null
+took=$(($(date +%s) - start))
+sleep 4  # a 1 s retry loop would log several more lines by now
+wlog_after=$(docker logs "$CNAME" 2>&1 | grep -c 'mcp_guard: watchdog')
+expect "the proxy test ran with localized server messages" "$(sqllocal "SELECT * FROM d1.no_such_table")" "ERROR 1146 .*existiert nicht"
+sqllocal "SET GLOBAL lc_messages = 'en_US'"
+# The statement runs its full 3 s: the server timer covers SELECTs only, and the
+# watchdog's kill is denied. The limitation is logged and documented, not retried away.
+if [ "$took" -ge 2 ] && [ "$took" -le 6 ]; then ok "proxy-authenticated session: DO SLEEP(3) runs to completion (${took}s)"; else bad "proxy-authenticated session: DO SLEEP(3) runs to completion" "took ${took}s"; fi
+expect "proxy-authenticated session: 1095 logged exactly once, no retry loop" "$wlog_after" "^$((wlog_before + 1))$"
+expect "the watchdog log line names error 1095 and the reason" "$(docker logs "$CNAME" 2>&1 | grep 'mcp_guard: watchdog' | tail -1)" "1095"
+sqllocal "SET GLOBAL check_proxy_users = OFF; SET GLOBAL sha256_password_proxy_users = OFF; DROP USER sproxy@'%'; DROP USER mcpacc@'%'" >/dev/null
+# --- a KILL denied because the statement is inside a DEFINER routine is retried ----------------
+# While a session runs a SQL SECURITY DEFINER routine it runs as the definer, and the
+# server refuses the MCP account's KILL with the same error 1095. That passes when the
+# routine returns, so the watchdog keeps the ticket and tries again every 5 s. Dropping it
+# let a statement escape the floor: here the first kill (1 s) lands inside f_nap, and
+# without a retry SLEEP(30) would run to its end.
+sqllocal "CREATE FUNCTION d1.f_nap() RETURNS INT NO SQL SQL SECURITY DEFINER RETURN SLEEP(0.5); GRANT EXECUTE ON FUNCTION d1.f_nap TO mcp@'%'" >/dev/null
+start=$(date +%s)
+mcp "DO d1.f_nap(), d1.f_nap(), d1.f_nap(), d1.f_nap(), d1.f_nap(), d1.f_nap(), SLEEP(30)" >/dev/null
+took=$(($(date +%s) - start))
+if [ "$took" -le 15 ]; then ok "a statement inside a DEFINER routine at its first kill is still stopped (${took}s)"; else bad "a statement inside a DEFINER routine at its first kill is still stopped" "took ${took}s"; fi
+sqllocal "DROP FUNCTION d1.f_nap" >/dev/null
+# --- kill-identity mismatch negative test (first-round item 7; test-only hook) ----------------
+# Guard test builds define MCP_GUARD_TEST_HOOKS=1 and register global bool
+# mcp.test_kill_identity_mismatch (default OFF; published release builds omit both).
+# When ON, kill_query points tls_kill_account at a deliberately wrong account so the
+# query callback's real identity gate (acct != *tls_kill_account) refuses KILL before
+# it runs and returns kPermanent. The target statement must then finish naturally and
+# exactly one refusal log line must appear (no retry loop), and with the knob OFF the
+# watchdog KILL must work again.
+# The variable exists only in a guard built with MCP_GUARD_TEST_HOOKS=ON (CI's build; not
+# release builds, not scripts/build-mcp-asan-26.10-docker.sh): without it the fault cannot
+# be injected and every SET below fails with error 1193 (unknown system variable, raised
+# by the parser before the guard sees the statement), so the checks would report failures
+# that say nothing about the guard.
+if has_test_hook test_kill_identity_mismatch; then
+	denied "mcp: test kill-identity mismatch knob refused to mcp under read_only" "$(mcp "SET GLOBAL mcp.test_kill_identity_mismatch = ON")" "mcp.read_only"
+	mismatch_wl_before=$(docker logs "$CNAME" 2>&1 | grep -c "effective account is not the registered one; KILL refused before it ran" || true)
+	sql "SET GLOBAL mcp.test_kill_identity_mismatch = ON" >/dev/null
+	start=$(date +%s)
+	mismatch_out=$(mcp "DO SLEEP(2)")
+	took=$(($(date +%s) - start))
+	if [ "$took" -ge 2 ] && [ "$took" -le 6 ] && [ -z "$mismatch_out" ]; then ok "kill-identity mismatch: KILL refused and DO SLEEP(2) finished naturally (${took}s)"; else bad "kill-identity mismatch: KILL refused and DO SLEEP(2) finished naturally" "took ${took}s out='$mismatch_out'"; fi
+	sleep 2
+	mismatch_wl_after=$(docker logs "$CNAME" 2>&1 | grep -c "effective account is not the registered one; KILL refused before it ran" || true)
+	expect "kill-identity mismatch: exactly one refusal logged, kPermanent no retry loop" "$((mismatch_wl_after - mismatch_wl_before))" "^1$"
+	sql "SET GLOBAL mcp.test_kill_identity_mismatch = OFF" >/dev/null
+	start=$(date +%s); mismatch_killed=$(mcp "DO SLEEP(3)"); took_kill=$(($(date +%s) - start)); if [ "$took_kill" -le 2 ] || printf '%s' "$mismatch_killed" | grep -Eq 'ERROR (1317|3024)'; then ok "kill-identity mismatch OFF: watchdog KILL works again (${took_kill}s)"; else bad "kill-identity mismatch OFF: watchdog KILL works again" "took ${took_kill}s out='$mismatch_killed'"; fi
+else
+	skip "kill-identity mismatch (4 checks)" "guard built without MCP_GUARD_TEST_HOOKS: mcp.test_kill_identity_mismatch does not exist"
+fi
 sql "SET GLOBAL mcp.max_execution_time_ms = 0" >/dev/null
 expect "mcp: no limit once the floor is 0" "$(mcp "SELECT @@max_execution_time")" "^0$"
 # A session already connected gets a new limit at its next statement.
@@ -345,7 +956,7 @@ sql "SET GLOBAL mcp.log_denials = ON" >/dev/null
 # --- performance_schema.mcp_tool_calls -------------------------------------------------------------
 # Statements labeled by mysql-mcp-server (/* mcp:tool=... req=... */) are grouped per tool call.
 # --comments: older clients strip comments by default.
-mcpc() { docker exec -i "$CNAME" mysql -h127.0.0.1 -umcp -pmcppass1 -N --batch --comments -e "$1" 2>&1 | grep -v "Using a password"; }
+mcpc() { docker exec -i "$CNAME" mysql --default-character-set=utf8mb4 -h127.0.0.1 -umcp -pmcppass1 -N --batch --comments -e "$1" 2>&1 | grep -v "Using a password"; }
 calls() { sql "SELECT CONCAT_WS(',', TOOL, ACCOUNT, STATEMENTS, ERRORS, DENIED) FROM performance_schema.mcp_tool_calls WHERE REQUEST_ID = '$1'"; }
 expect "mcp.tool_calls_history_size default" "$(sql "SELECT @@mcp.tool_calls_history_size")" "^1000$"
 expect "mcp_tool_calls empty before any labeled statement" "$(sql "SELECT COUNT(*) FROM performance_schema.mcp_tool_calls")" "^0$"
@@ -390,7 +1001,7 @@ expect "no enforcement after uninstall" "$(mcp "INSERT INTO d1.t VALUES (5); SEL
 # then sent over the same connection, through a FIFO.
 early_dir=$(mktemp -d)
 mkfifo "$early_dir/in"
-docker exec -i "$CNAME" mysql -h127.0.0.1 -umcp -pmcppass1 -N <"$early_dir/in" >"$early_dir/out" 2>&1 &
+docker exec -i "$CNAME" mysql --default-character-set=utf8mb4 -h127.0.0.1 -umcp -pmcppass1 -N <"$early_dir/in" >"$early_dir/out" 2>&1 &
 early=$!
 exec 3>"$early_dir/in"
 idle_mcp() { sql "SELECT COUNT(*) FROM performance_schema.processlist WHERE USER = 'mcp' AND COMMAND = 'Sleep'"; }
@@ -424,5 +1035,9 @@ else
 fi
 CNAME=$CNAME_MAIN
 
-echo "== mysql:$TAG: $PASS passed, $FAIL failed"
+if [ "$SKIP" = 0 ]; then
+	echo "== mysql:$TAG: $PASS passed, $FAIL failed"
+else
+	echo "== mysql:$TAG: $PASS passed, $FAIL failed, $SKIP skipped"
+fi
 [ "$FAIL" = 0 ]
