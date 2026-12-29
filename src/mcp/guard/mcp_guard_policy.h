@@ -933,6 +933,25 @@ inline const char *time_limit_violation(std::string_view cmd, const char *query,
   return time_limit_violation(cmd, query, len, floor, read_statement(query, len, server_version));
 }
 
+// ----- Late KILL -----------------------------------------------------------------------
+
+// Why a statement is refused when it starts after an earlier statement of its session
+// ended with that statement's KILL QUERY still executing (StatementWatchdog::remove()
+// returned false), or nullptr when it may run. executing: that KILL has not returned, so
+// it can still arrive, during this statement. pending: it has returned and the session's
+// KILL QUERY flag is set: it arrived after the server last cleared the flag (at the
+// start of this command, or at the end of the previous statement of the same packet)
+// and would interrupt this statement, which is within its own time.
+inline const char *late_kill_refusal(bool executing, bool pending) {
+  if (executing)
+    return "the KILL QUERY of an earlier statement of this session, which ran past the "
+           "limit, has not returned yet; try again";
+  if (pending)
+    return "the KILL QUERY of an earlier statement of this session, which ran past the "
+           "limit, arrived as this statement started; try again";
+  return nullptr;
+}
+
 // ----- Error log -----------------------------------------------------------------------
 
 // One reading of redact_for_log(): backslash_escapes as in tokenize().

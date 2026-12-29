@@ -50,6 +50,7 @@
 #include <mysql/components/services/mysql_runtime_error_service.h>
 #include <mysql/components/services/mysql_string.h>
 #include <mysql/components/services/mysql_system_variable.h>
+#include <mysql/components/services/bits/mysql_thd_attributes_bits.h>
 #include <mysql/components/services/mysql_thd_attributes.h>
 #include <mysql/components/services/mysql_thd_store_service.h>
 #include <mysql/components/services/pfs_plugin_table_service.h>
@@ -219,6 +220,12 @@ bool opt_test_drop_statement_end = false;
 // session: a kill that is blocked, as on the component registry's lock during an
 // UNINSTALL COMPONENT.
 unsigned long opt_test_kill_delay_ms = 0;
+// Test-only: a KILL that is late. Every watchdog kill sleeps this many milliseconds
+// between its gate and its KILL statement (a KILL statement that executes for that
+// long), and a statement of a session whose late KILL can still arrive is held at its
+// start until the KILL has returned, so that the KILL arrives where the server no longer
+// discards it. Set back to 0 while a kill sleeps, the kill stays late and nothing is held.
+unsigned long opt_test_late_kill_ms = 0;
 // Test-only: the next deinit fails at one step, as when the server refuses it: 1 the
 // library cannot be pinned (reached only with a kill blocked), 2 a system variable, 3
 // the session slot, 4 the status variables. It fires once and resets itself: the
@@ -285,6 +292,7 @@ bool bool_registered[kBoolVarCount] = {};
 bool test_mismatch_registered = false;
 bool test_drop_end_registered = false;
 bool test_kill_delay_registered = false;
+bool test_late_kill_registered = false;
 bool test_fail_deinit_registered = false;
 #endif
 bool allowed_registered = false;
@@ -346,6 +354,13 @@ bool unregister_sysvars() {
       failed = true;
     else
       test_kill_delay_registered = false;
+  }
+  if (test_late_kill_registered) {
+    if (mysql_service_component_sys_variable_unregister->unregister_variable(
+            "mcp", "test_late_kill_ms"))
+      failed = true;
+    else
+      test_late_kill_registered = false;
   }
   if (test_fail_deinit_registered) {
     if (mysql_service_component_sys_variable_unregister->unregister_variable(
@@ -481,6 +496,13 @@ bool register_sysvars() {
             nullptr, &delay_arg, &opt_test_kill_delay_ms))
       return true;
     test_kill_delay_registered = true;
+    if (mysql_service_component_sys_variable_register->register_variable(
+            "mcp", "test_late_kill_ms",
+            PLUGIN_VAR_LONG | PLUGIN_VAR_UNSIGNED | PLUGIN_VAR_RQCMDARG,
+            "Test only: milliseconds every watchdog KILL statement takes", nullptr, nullptr,
+            &delay_arg, &opt_test_late_kill_ms))
+      return true;
+    test_late_kill_registered = true;
   }
   {
     INTEGRAL_CHECK_ARG(ulong) fail_arg;
@@ -700,6 +722,11 @@ KillResult kill_query(const StatementWatchdog::Target &e, StatementWatchdog::Kil
     return KillResult::kCancelled;
   }
   ++watchdog_kills;
+#ifdef MCP_GUARD_TEST_HOOKS
+  // A KILL statement that executes for this long.
+  if (opt_test_late_kill_ms != 0)
+    std::this_thread::sleep_for(std::chrono::milliseconds(opt_test_late_kill_ms));
+#endif
   const bool sent = mysql_service_mysql_command_query->query(h, sql.data(), sql.size()) == 0;
   gate.landed();  // before anything else: close() below takes the registry lock
   const bool id_rejected = tls_kill_identity_rejected;
@@ -798,7 +825,8 @@ struct SessionState {
   // The ticket of an earlier statement whose KILL was executing when the statement ended
   // and had not returned when the guard stopped waiting for it (StatementWatchdog::
   // remove() returned false), or 0. That KILL can still arrive, on whatever the session
-  // runs then: its statements are refused until the KILL has returned.
+  // runs then: its statements are refused until the KILL has returned, and the first one
+  // after that too if the KILL arrived on it.
   uint64_t late_kill_ticket = 0;
   // Top-level statement starts without a matching end: 1 for the outermost running
   // statement (the one that owns watch_ticket), higher for the prepared statement an
@@ -1171,6 +1199,16 @@ bool session_client_charset(MYSQL_THD thd, std::string *charset) {
     return false;
   charset->assign(value.str, value.length);
   return true;
+}
+
+// Whether a KILL QUERY is pending on the session: THD::killed is KILL_QUERY, which the
+// "thd_status" THD attribute reports as STATUS_QUERY_KILLED (mysql_thd_attributes_imp.cc,
+// the same on 8.4.11, 9.7.2 and 26.10.0). False when it cannot be read.
+bool session_query_killed(MYSQL_THD thd) {
+  uint16_t status = 0;
+  return thd != nullptr &&
+         !mysql_service_mysql_thd_attributes->get(thd, "thd_status", &status) &&
+         status == STATUS_QUERY_KILLED;
 }
 
 // True when the statement on thd runs under a binary-protocol COM_STMT_EXECUTE, i.e. its
@@ -1605,13 +1643,25 @@ bool Event_tracking_query_implementation::callback(const mysql_event_tracking_qu
   };
   // The KILL QUERY of an earlier statement of this session may still arrive (see
   // SessionState::late_kill_ticket): it would interrupt this statement, which is within
-  // its own time. Refused, by name, until that KILL has returned.
+  // its own time. Refused, by name, until that KILL has returned. And once more when it
+  // has returned and its flag is on the session: it arrived after the server last
+  // cleared the flag (at the start of this command, or at the end of the previous
+  // statement of the same packet; while the server parsed this statement, typically), so
+  // the server would interrupt this statement (error 1317). The flag is read after
+  // landing(): a KILL sets it before it returns (sql_parse.cc kill_one_thread). A refusal
+  // ends the command, and the server clears the flag at the start of the next one.
   if (top_level_event && state->late_kill_ticket != 0) {
-    if (statement_watchdog.landing(state->late_kill_ticket))
-      return refuse("mcp.max_execution_time_ms",
-                    "the KILL QUERY of an earlier statement of this session, which ran "
-                    "past the limit, has not returned yet; try again");
-    state->late_kill_ticket = 0;
+#ifdef MCP_GUARD_TEST_HOOKS
+    // Held where the server no longer discards a KILL, until the late one has arrived.
+    for (int i = 0; i < 3000 && opt_test_late_kill_ms != 0 &&
+                    statement_watchdog.landing(state->late_kill_ticket);
+         ++i)
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+#endif
+    const bool executing = statement_watchdog.landing(state->late_kill_ticket);
+    if (!executing) state->late_kill_ticket = 0;
+    const char *late = mcp_guard::late_kill_refusal(executing, session_query_killed(thd));
+    if (late != nullptr) return refuse("mcp.max_execution_time_ms", late);
   }
   // F5: the watchdog's internal kill session runs its KILL QUERY even while admission
   // is closed; the identity gate above is unaffected and still runs first.

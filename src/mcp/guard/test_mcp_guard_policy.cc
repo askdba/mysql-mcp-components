@@ -257,6 +257,26 @@ int main() {
     ++failures;
   }
 
+  // A late KILL: refused while it executes, and when it has arrived on this statement;
+  // a KILL that has returned and left no flag was discarded by the server.
+  {
+    const char *executing = late_kill_refusal(true, false);
+    const char *arrived = late_kill_refusal(false, true);
+    if (executing == nullptr || std::strstr(executing, "has not returned yet") == nullptr ||
+        late_kill_refusal(true, true) != executing) {
+      std::printf("FAIL late KILL: a KILL that is executing refuses, whatever the flag\n");
+      ++failures;
+    }
+    if (arrived == nullptr || std::strstr(arrived, "arrived as this statement started") == nullptr) {
+      std::printf("FAIL late KILL: a KILL that arrived on this statement refuses\n");
+      ++failures;
+    }
+    if (late_kill_refusal(false, false) != nullptr) {
+      std::printf("FAIL late KILL: a KILL the server discarded refuses nothing\n");
+      ++failures;
+    }
+  }
+
   // Error log redaction.
   {
     const char *q = "SELECT 'token=secret', \"pw\" FROM `t`\nWHERE a = 'it''s'";

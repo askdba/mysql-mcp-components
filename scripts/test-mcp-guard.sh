@@ -42,6 +42,7 @@ cleanup() {
 	sql "SET GLOBAL mcp.test_kill_identity_mismatch = OFF" >/dev/null 2>&1
 	sql "SET GLOBAL mcp.test_drop_statement_end = OFF" >/dev/null 2>&1
 	sql "SET GLOBAL mcp.test_kill_delay_ms = 0" >/dev/null 2>&1
+	sql "SET GLOBAL mcp.test_late_kill_ms = 0" >/dev/null 2>&1
 	sql "SET GLOBAL mcp.test_fail_deinit = 0" >/dev/null 2>&1
 	if [ -n "${ASAN_LOG_DIR:-}" ]; then
 		mkdir -p "$ASAN_LOG_DIR"
@@ -1059,6 +1060,58 @@ if has_test_hook test_kill_delay_ms; then
 else
 	skip "blocked kill (2 checks)" "guard built without MCP_GUARD_TEST_HOOKS: mcp.test_kill_delay_ms does not exist"
 fi
+# --- a KILL that is late (test-only hook) --------------------------------------------------------
+# A statement's end waits for a KILL that is executing, for 5 s at most; a KILL statement
+# that takes longer arrives afterwards, on whatever the connection runs then (KILL QUERY
+# names the connection). mcp.test_late_kill_ms (guard test builds only) makes every KILL
+# statement take that long, and holds the next statement of the session at its start
+# until the KILL has arrived. With 8 s: N = DO SLEEP(2) passes the 1 s floor, its KILL is
+# admitted at 1 s and arrives at 9 s; N ends at 2 s and its end stops waiting at 7 s.
+#  - The statement after N starts at 7 s and is held, so the KILL arrives on it at 9 s,
+#    where the server no longer discards it (the statement failed with error 1317). The
+#    guard refuses it instead, before it runs, and the statement after that runs.
+#  - The same with the three statements in one packet: the refusal ends the packet.
+#  - With the hook set back to 0 while the KILL sleeps, nothing is held: the statements
+#    sent at 7 s are refused because the KILL has not returned.
+if has_test_hook test_late_kill_ms; then
+	# mcpf SQL: statements from stdin, going on after an error.
+	mcpf() { printf '%s\n' "$1" | docker exec -i "$CNAME" mysql --default-character-set=utf8mb4 -h127.0.0.1 -umcp -p${MCP_PASS} -N --batch --force 2>&1 | grep -v "Using a password"; }
+	late_logged() { docker logs "$CNAME" 2>&1 | grep -c 'mcp_guard: watchdog: .*the KILL QUERY of a statement that has ended did not return in time'; }
+	late_refused() { printf '%s\n' "$1" | grep -c 'ERROR 1290 .*mcp\.max_execution_time_ms'; }
+	sql "SET GLOBAL mcp.max_execution_time_ms = 1000; SET GLOBAL mcp.test_late_kill_ms = 8000" >/dev/null
+	late_log0=$(late_logged)
+	late_out=$(mcpf "DO SLEEP(2); SELECT COUNT(*) FROM d1.t; SELECT 'third';")
+	if [ "$(late_refused "$late_out")" = 1 ] && [ "$(printf '%s\n' "$late_out" | tail -1)" = "third" ] && ! printf '%s' "$late_out" | grep -q 'ERROR 1317'; then
+		ok "late KILL: the statement it arrives on is refused, not interrupted, and the next one runs"
+	else
+		bad "late KILL: the statement it arrives on is refused, not interrupted, and the next one runs" "got: $(printf '%s' "$late_out" | tr '\n' ' ' | head -c 300)"
+	fi
+	expect "late KILL: the statement end that stopped waiting for it is logged" "$(($(late_logged) - late_log0))" "^1$"
+	late_out=$(packet "DO SLEEP(2); SELECT COUNT(*) FROM d1.t; SELECT 'third'")
+	if [ "$(late_refused "$late_out")" = 1 ] && ! printf '%s' "$late_out" | grep -Eq 'ERROR 1317|third'; then
+		ok "late KILL: the same in one packet, and the refusal ends the packet"
+	else
+		bad "late KILL: the same in one packet, and the refusal ends the packet" "got: $(printf '%s' "$late_out" | tr '\n' ' ' | head -c 300)"
+	fi
+	late_file=$(mktemp)
+	mcpf "DO SLEEP(2); SELECT 'second'; SELECT 'third';" >"$late_file" 2>&1 &
+	late_pid=$!
+	wait_blk 2 || bad "late KILL: background session reached DO SLEEP(2)" "not seen in 5 s"
+	sleep 2   # the KILL was admitted at 1 s and sleeps
+	sql "SET GLOBAL mcp.test_late_kill_ms = 0" >/dev/null
+	wait "$late_pid"
+	late_out=$(cat "$late_file"); rm -f "$late_file"
+	if [ "$(late_refused "$late_out")" = 2 ] && ! printf '%s' "$late_out" | grep -Eq 'ERROR 1317|second|third'; then
+		ok "late KILL: the session's statements are refused until it has returned"
+	else
+		bad "late KILL: the session's statements are refused until it has returned" "got: $(printf '%s' "$late_out" | tr '\n' ' ' | head -c 300)"
+	fi
+	sleep 3   # (that KILL returns at 9 s; the session ended at 7 s)
+	start=$(date +%s); late_killed=$(mcp "DO SLEEP(5)"); took=$(($(date +%s) - start))
+	if [ "$took" -le 3 ] && { [ -z "$late_killed" ] || printf '%s' "$late_killed" | grep -Eq '^ERROR (1317|3024) '; }; then ok "late KILL: the watchdog kills again afterwards (${took}s)"; else bad "late KILL: the watchdog kills again afterwards" "took ${took}s out='$late_killed'"; fi
+else
+	skip "late KILL (5 checks)" "guard built without MCP_GUARD_TEST_HOOKS: mcp.test_late_kill_ms does not exist"
+fi
 sql "SET GLOBAL mcp.max_execution_time_ms = 0" >/dev/null
 expect "mcp: no limit once the floor is 0" "$(mcp "SELECT @@max_execution_time")" "^0$"
 # A session already connected gets a new limit at its next statement.
@@ -1138,7 +1191,7 @@ sql "SET GLOBAL mcp.max_execution_time_ms = 1500" >/dev/null
 sql "SET GLOBAL mcp.max_execution_time_ms = 0" >/dev/null
 
 # --- mcp.log_denials -----------------------------------------------------------------------------
-expect "refusals are written to the error log" "$(docker logs "$CNAME" 2>&1 | grep 'mcp_guard: refused by' | tail -3)" '\[MY-011071\] \[mcp_guard\] mcp_guard: refused by mcp\.(read_only|max_execution_time_ms): MCP connection [0-9]+'
+expect "refusals are written to the error log" "$(docker logs "$CNAME" 2>&1 | grep 'mcp_guard: refused by' | tail -3)" '\[MY-011071\] \[mcp_guard\] mcp_guard: refused by mcp\.(read_only|max_execution_time_ms)( \([^)]*\))?: MCP connection [0-9]+'
 mcp "SELECT 'token=hunter2' FROM d1.t FOR UPDATE" >/dev/null
 mcp "SET SESSION sql_mode = 'NO_BACKSLASH_ESCAPES'; SELECT 'a\\', 'token=hunter2' FROM d1.t FOR UPDATE" >/dev/null
 expect "error log redacts string literals" "$(docker logs "$CNAME" 2>&1 | grep 'mcp_guard: refused by' | grep -c 'hunter2')" "^0$"
@@ -1282,9 +1335,10 @@ fu_client() {
 }
 fu_dir=$(mktemp -d)
 fu_client "$fu_dir" "" || bad "failed uninstall: idle session X" "did not get ready"
+fu_before=$(fu_logged 'mcp_guard: UNINSTALL COMPONENT: the server has taken the guard off its event channels')   # earlier uninstalls logged it too
 expect "UNINSTALL COMPONENT is refused while another session holds the guard's services (3540)" "$(sql "UNINSTALL COMPONENT 'file://component_mcp_guard'")" "ERROR 3540 "
 expect "refused uninstall: the guard is still loaded and mcp.detached says it enforces nothing" "$(fu_detached)" "^1 mcp.detached ON $"
-expect "refused uninstall: the error log says so" "$(fu_logged 'mcp_guard: UNINSTALL COMPONENT: the server has taken the guard off its event channels')" "^[1-9]"
+expect "refused uninstall: the error log says so" "$(($(fu_logged 'mcp_guard: UNINSTALL COMPONENT: the server has taken the guard off its event channels') - fu_before))" "^1$"
 expect "refused uninstall: INSTALL COMPONENT does not bring it back (3529)" "$(sql "INSTALL COMPONENT 'file://component_mcp_guard'")" "ERROR 3529 "
 exec 3>&-
 wait "$fu_pid"
