@@ -896,7 +896,7 @@ inline bool hint_raises_time_limit(const char *s, size_t n, unsigned long long f
     // cannot decide differently. Without an '=' up to the end of the body the span is
     // the rest of the body (an unfinished or malformed SET_VAR is refused on any such
     // byte after it), and every later SET_VAR lies inside it: nothing is left to search.
-    // Searching again from k re-read the body once per SET_VAR: 65,536 of them without
+    // Searching again from k re-read the body once per SET_VAR: 32,768 of them without
     // an '=' in a 256 KiB statement took 1.7 s, before the watchdog knows the statement.
     k = 0;
     while ((k = body.find("SET_VAR", k)) != std::string::npos) {
