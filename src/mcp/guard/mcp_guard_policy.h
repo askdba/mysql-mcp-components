@@ -889,12 +889,22 @@ inline bool hint_raises_time_limit(const char *s, size_t n, unsigned long long f
       if (after >= body.size() || (body[after] != ')' && body[after] != ',')) return true;
       k = e;
     }
+    // One forward pass, so that the cost is linear in the body: after the name span
+    // [k, eq) of one SET_VAR the search goes on from eq, not from k. A SET_VAR that
+    // starts inside that span ends inside it too ("SET_VAR" has no '='), its first '='
+    // is the same eq, and its name span is the tail of the one just checked, so it
+    // cannot decide differently. Without an '=' up to the end of the body the span is
+    // the rest of the body (an unfinished or malformed SET_VAR is refused on any such
+    // byte after it), and every later SET_VAR lies inside it: nothing is left to search.
+    // Searching again from k re-read the body once per SET_VAR: 65,536 of them without
+    // an '=' in a 256 KiB statement took 1.7 s, before the watchdog knows the statement.
     k = 0;
     while ((k = body.find("SET_VAR", k)) != std::string::npos) {
       k += std::strlen("SET_VAR");
-      size_t eq = body.find('=', k);
-      if (eq == std::string::npos) eq = body.size();
-      if (has_non_ascii_bytes(body.data() + k, eq - k)) return true;
+      const size_t eq = body.find('=', k);
+      const size_t stop = eq == std::string::npos ? body.size() : eq;
+      if (has_non_ascii_bytes(body.data() + k, stop - k)) return true;
+      k = stop;
     }
     if (end == std::string::npos) break;
     pos = end + 2;
