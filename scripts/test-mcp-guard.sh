@@ -1108,7 +1108,7 @@ if has_test_hook test_late_kill_ms; then
 	fi
 	sleep 3   # (that KILL returns at 9 s; the session ended at 7 s)
 	start=$(date +%s); late_killed=$(mcp "DO SLEEP(5)"); took=$(($(date +%s) - start))
-	if [ "$took" -le 3 ]; then ok "late KILL: the watchdog kills again afterwards (${took}s)"; else bad "late KILL: the watchdog kills again afterwards" "took ${took}s out='$late_killed'"; fi
+	if [ "$took" -le 3 ] && { [ -z "$late_killed" ] || printf '%s' "$late_killed" | grep -Eq '^ERROR (1317|3024) '; }; then ok "late KILL: the watchdog kills again afterwards (${took}s)"; else bad "late KILL: the watchdog kills again afterwards" "took ${took}s out='$late_killed'"; fi
 else
 	skip "late KILL (5 checks)" "guard built without MCP_GUARD_TEST_HOOKS: mcp.test_late_kill_ms does not exist"
 fi
