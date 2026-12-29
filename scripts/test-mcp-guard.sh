@@ -42,6 +42,7 @@ cleanup() {
 	sql "SET GLOBAL mcp.test_kill_identity_mismatch = OFF" >/dev/null 2>&1
 	sql "SET GLOBAL mcp.test_drop_statement_end = OFF" >/dev/null 2>&1
 	sql "SET GLOBAL mcp.test_kill_delay_ms = 0" >/dev/null 2>&1
+	sql "SET GLOBAL mcp.test_fail_deinit = 0" >/dev/null 2>&1
 	if [ -n "${ASAN_LOG_DIR:-}" ]; then
 		mkdir -p "$ASAN_LOG_DIR"
 		for ac in "${CNAME_LCTN%-lctn}" "$CNAME_LCTN"; do
@@ -1240,6 +1241,99 @@ if [ "$un_blocked" = 1 ]; then
 	sleep 6   # the thread left behind has finished by now: the server must still be there
 	expect "reinstalled after that uninstall: the server is up and the guard enforces" "$(mcp "CREATE TABLE d1.un (a INT)")" "ERROR 1290 .*mcp.read_only"
 	sql "SET GLOBAL mcp.max_execution_time_ms = 0" >/dev/null
+fi
+
+# --- an uninstall that fails -------------------------------------------------------------------
+# The server takes a component off its event channels as the first step of an UNINSTALL
+# COMPONENT and does not put it back when the unload then fails: the guard stays loaded,
+# with its variables, and is shown no statement. Nothing the guard does undoes that, so
+# what is checked is that the state can be told (status variable mcp.detached, the error
+# log) and that it ends as the docs say: UNINSTALL again until it succeeds, then INSTALL.
+# Two failures need no test hook:
+#  - the server refuses the unload (error 3540) while another session holds the guard's
+#    services, as every session does that has run a statement since the install: X;
+#  - the guard's deinit fails because performance_schema.mcp_tool_calls cannot be dropped
+#    while a session holds a metadata lock on it: A, which connects after the first
+#    failure and so holds none of the guard's services.
+fu_detached() { sql "SELECT COUNT(*) FROM mysql.component WHERE component_urn = 'file://component_mcp_guard'; SHOW STATUS LIKE 'mcp.detached'" | tr '\n\t' '  '; }
+fu_logged() { docker logs "$CNAME" 2>&1 | grep -c -- "$1"; }
+# fu_enforcing LABEL: an MCP write is refused, mcp.statements_total advances, not detached.
+fu_enforcing() {
+	local t0 t1 out
+	t0=$(sql "SHOW STATUS LIKE 'mcp.statements_total'" | cut -f2)
+	out=$(mcp "INSERT INTO d1.t VALUES (7)")
+	t1=$(sql "SHOW STATUS LIKE 'mcp.statements_total'" | cut -f2)
+	if printf '%s\n' "$out" | grep -Eq 'ERROR 1290 .*mcp.read_only' && [ "${t1:-0}" -gt "${t0:-0}" ] 2>/dev/null &&
+		[ "$(sql "SHOW STATUS LIKE 'mcp.detached'" | cut -f2)" = OFF ]; then
+		ok "$1"
+	else
+		bad "$1" "out='$(printf '%s' "$out" | head -c 120)' mcp.statements_total ${t0:-?} -> ${t1:-?}"
+	fi
+}
+# fu_client DIR SQL: a root session that runs SQL and then stays connected until fd 3 is closed.
+fu_client() {
+	mkfifo "$1/in"
+	docker exec -i "$CNAME" mysql --default-character-set=utf8mb4 --unbuffered -h127.0.0.1 -uroot -ptestpass -N <"$1/in" >"$1/out" 2>&1 &
+	fu_pid=$!
+	exec 3>"$1/in"
+	printf '%s SELECT %s;\n' "$2" "'fu ready'" >&3
+	for _ in $(seq 1 40); do grep -q 'fu ready' "$1/out" 2>/dev/null && return 0; sleep 0.25; done
+	return 1
+}
+fu_dir=$(mktemp -d)
+fu_client "$fu_dir" "" || bad "failed uninstall: idle session X" "did not get ready"
+expect "UNINSTALL COMPONENT is refused while another session holds the guard's services (3540)" "$(sql "UNINSTALL COMPONENT 'file://component_mcp_guard'")" "ERROR 3540 "
+expect "refused uninstall: the guard is still loaded and mcp.detached says it enforces nothing" "$(fu_detached)" "^1 mcp.detached ON $"
+expect "refused uninstall: the error log says so" "$(fu_logged 'mcp_guard: UNINSTALL COMPONENT: the server has taken the guard off its event channels')" "^[1-9]"
+expect "refused uninstall: INSTALL COMPONENT does not bring it back (3529)" "$(sql "INSTALL COMPONENT 'file://component_mcp_guard'")" "ERROR 3529 "
+exec 3>&-
+wait "$fu_pid"
+rm -rf "$fu_dir"
+fu_dir=$(mktemp -d)
+fu_client "$fu_dir" "BEGIN; SELECT COUNT(*) FROM performance_schema.mcp_tool_calls;" || bad "failed uninstall: session A with the metadata lock" "did not get ready"
+expect "UNINSTALL COMPONENT fails in the guard's deinit when mcp_tool_calls cannot be dropped (1205)" "$(sql "SET lock_wait_timeout = 1; UNINSTALL COMPONENT 'file://component_mcp_guard'")" "ERROR 1205 "
+expect "failed deinit: the guard is still loaded and mcp.detached says it enforces nothing" "$(fu_detached)" "^1 mcp.detached ON $"
+expect "failed deinit: the error log says what failed and what to do" "$(fu_logged 'mcp_guard: the unload failed: performance_schema.mcp_tool_calls could not be dropped. The guard stays loaded')" "^1$"
+exec 3>&-
+wait "$fu_pid"
+rm -rf "$fu_dir"
+expect "failed deinit: UNINSTALL COMPONENT again goes through" "$(sql "UNINSTALL COMPONENT 'file://component_mcp_guard'")" "^$"
+expect "failed deinit: nothing of the guard is left after that" "$(sql "SELECT COUNT(*) FROM mysql.component WHERE component_urn = 'file://component_mcp_guard'; SHOW VARIABLES LIKE 'mcp.%'; SHOW STATUS LIKE 'mcp.%'" | tr '\n' ' ')" "^0 $"
+expect "failed deinit: INSTALL COMPONENT after that" "$(sql "INSTALL COMPONENT 'file://component_mcp_guard'")" "^$"
+fu_enforcing "failed deinit: the reinstalled guard enforces"
+# The other steps of the deinit fail only when the server refuses an unregistration,
+# which it does not do on request: mcp.test_fail_deinit (guard test builds only) makes
+# the next deinit fail at one step, as if it had. 2: a system variable (nothing is undone
+# yet); 3: the session slot (variables and table are gone, the watchdog still runs); 4:
+# the status variables (everything else is gone). 1: the library cannot be pinned for a
+# watchdog thread that is inside a blocked kill (DO SLEEP(1.5) passes the 1 s floor, its
+# kill is held for 8 s, and the UNINSTALL comes while it is): the deinit gives up after
+# its 2 s wait with everything in place, and the repeated UNINSTALL finds the kill done.
+if has_test_hook test_fail_deinit; then
+	for fu_step in 2 3 4 1; do
+		case $fu_step in
+			1) fu_what="a watchdog kill session has not returned and the library could not be pinned" ;;
+			2) fu_what="a system variable could not be unregistered" ;;
+			3) fu_what="the session slot could not be unregistered" ;;
+			4) fu_what="the status variables could not be unregistered" ;;
+		esac
+		fu_before=$(fu_logged "mcp_guard: the unload failed: $fu_what. The guard stays loaded")
+		if [ "$fu_step" = 1 ]; then
+			sql "SET GLOBAL mcp.max_execution_time_ms = 1000; SET GLOBAL mcp.test_kill_delay_ms = 8000" >/dev/null
+			mcp "DO SLEEP(1.5)" >/dev/null 2>&1
+		fi
+		expect "deinit fails at step $fu_step: UNINSTALL COMPONENT fails (3538)" "$(sql "SET GLOBAL mcp.test_fail_deinit = $fu_step; UNINSTALL COMPONENT 'file://component_mcp_guard'")" "ERROR 3538 "
+		fu_after=$(fu_logged "mcp_guard: the unload failed: $fu_what. The guard stays loaded")
+		expect "deinit fails at step $fu_step: still loaded, mcp.detached is ON and the error log says what failed" "$(fu_detached)log+$((fu_after - fu_before))" "^1 mcp.detached ON log\+1$"
+		if [ "$fu_step" = 1 ]; then
+			sql "SET GLOBAL mcp.test_kill_delay_ms = 0" >/dev/null
+			sleep 7   # the blocked kill has returned
+		fi
+		expect "deinit fails at step $fu_step: UNINSTALL COMPONENT again, then INSTALL COMPONENT" "$(sql "UNINSTALL COMPONENT 'file://component_mcp_guard'; INSTALL COMPONENT 'file://component_mcp_guard'")" "^$"
+		fu_enforcing "deinit fails at step $fu_step: the reinstalled guard enforces"
+	done
+else
+	skip "forced deinit failures (16 checks)" "guard built without MCP_GUARD_TEST_HOOKS: mcp.test_fail_deinit does not exist"
 fi
 
 # --- lower_case_table_names = 1: allowed_schemas compares case-insensitively ---------------------

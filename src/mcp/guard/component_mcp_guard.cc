@@ -33,7 +33,7 @@
 // option ..."), like the server's own read_only. SET GLOBAL / PERSIST of mcp.* needs
 // MCP_ADMIN on top of SYSTEM_VARIABLES_ADMIN. Status variables: mcp.sessions_connected,
 // mcp.statements_total, mcp.statements_denied, mcp.table_access_denied,
-// mcp.watchdog_kills.
+// mcp.watchdog_kills, mcp.detached.
 
 #include <mysql/components/component_implementation.h>
 #include <mysql/components/service_implementation.h>
@@ -41,6 +41,7 @@
 #include <mysql/components/services/component_sys_var_service.h>
 #include <mysql/components/services/audit_api_connection_service.h>
 #include <mysql/components/services/audit_api_message_service.h>
+#include <mysql/components/services/dynamic_loader_service_notification.h>
 #include <mysql/components/services/dynamic_privilege.h>
 #include <mysql/components/services/defs/mysql_string_defs.h>
 #include <mysql/components/services/log_builtins.h>
@@ -218,6 +219,16 @@ bool opt_test_drop_statement_end = false;
 // session: a kill that is blocked, as on the component registry's lock during an
 // UNINSTALL COMPONENT.
 unsigned long opt_test_kill_delay_ms = 0;
+// Test-only: the next deinit fails at one step, as when the server refuses it: 1 the
+// library cannot be pinned (reached only with a kill blocked), 2 a system variable, 3
+// the session slot, 4 the status variables. It fires once and resets itself: the
+// variable may be gone when the UNINSTALL is repeated.
+unsigned long opt_test_fail_deinit = 0;
+bool test_fail_deinit_at(unsigned long step) {
+  if (opt_test_fail_deinit != step) return false;
+  opt_test_fail_deinit = 0;
+  return true;
+}
 #endif
 unsigned long opt_max_execution_time_ms = 0;  // 0: no floor
 unsigned long opt_tool_calls_history_size = 1000;  // rows of performance_schema.mcp_tool_calls
@@ -274,6 +285,7 @@ bool bool_registered[kBoolVarCount] = {};
 bool test_mismatch_registered = false;
 bool test_drop_end_registered = false;
 bool test_kill_delay_registered = false;
+bool test_fail_deinit_registered = false;
 #endif
 bool allowed_registered = false;
 bool time_registered = false;
@@ -334,6 +346,13 @@ bool unregister_sysvars() {
       failed = true;
     else
       test_kill_delay_registered = false;
+  }
+  if (test_fail_deinit_registered) {
+    if (mysql_service_component_sys_variable_unregister->unregister_variable(
+            "mcp", "test_fail_deinit"))
+      failed = true;
+    else
+      test_fail_deinit_registered = false;
   }
 #endif
   return failed;
@@ -463,6 +482,20 @@ bool register_sysvars() {
       return true;
     test_kill_delay_registered = true;
   }
+  {
+    INTEGRAL_CHECK_ARG(ulong) fail_arg;
+    fail_arg.def_val = 0;
+    fail_arg.min_val = 0;
+    fail_arg.max_val = 4;
+    fail_arg.blk_sz = 0;
+    if (mysql_service_component_sys_variable_register->register_variable(
+            "mcp", "test_fail_deinit",
+            PLUGIN_VAR_LONG | PLUGIN_VAR_UNSIGNED | PLUGIN_VAR_RQCMDARG,
+            "Test only: the next deinit fails at this step (1 pin, 2 variables, 3 slot, 4 status)",
+            nullptr, nullptr, &fail_arg, &opt_test_fail_deinit))
+      return true;
+    test_fail_deinit_registered = true;
+  }
 #endif
   // A persisted or command-line value is stored without the update callback: parse it.
   set_allowed_schemas(opt_allowed_schemas);
@@ -478,6 +511,13 @@ std::atomic<long long> table_access_denied{0};
 std::atomic<long long> watchdog_kills{0};  // KILL QUERY statements the watchdog has sent
 static_assert(sizeof(std::atomic<long long>) == sizeof(long long),
               "status variables read the atomics as plain long long");
+// ON from the moment the server announces that it unloads this component (unload_notify,
+// below): from then on it shows the guard no event. A value that can still be read
+// belongs to an UNINSTALL COMPONENT that is running or has failed; after a failed one the
+// guard is loaded, with its variables, and enforces nothing.
+std::atomic<bool> detached{false};
+static_assert(sizeof(std::atomic<bool>) == sizeof(bool),
+              "the status variable reads the atomic as a plain bool");
 
 SHOW_VAR status_vars[] = {
     {"mcp.sessions_connected", reinterpret_cast<char *>(&sessions_connected), SHOW_LONGLONG,
@@ -490,6 +530,7 @@ SHOW_VAR status_vars[] = {
      SHOW_SCOPE_GLOBAL},
     {"mcp.watchdog_kills", reinterpret_cast<char *>(&watchdog_kills), SHOW_LONGLONG,
      SHOW_SCOPE_GLOBAL},
+    {"mcp.detached", reinterpret_cast<char *>(&detached), SHOW_BOOL, SHOW_SCOPE_GLOBAL},
     {nullptr, nullptr, SHOW_LONGLONG, SHOW_SCOPE_GLOBAL}};
 bool status_registered = false;
 
@@ -1728,7 +1769,53 @@ bool Event_tracking_table_access_implementation::callback(
 
 namespace {
 
-mysql_service_status_t mcp_guard_deinit_paused(bool watchdog_quiet);
+// An unload of this component that does not complete leaves the guard installed in name
+// only, and the server gives it no way to know or to undo it. In order (8.4.11, 9.7.2 and
+// 26.10.0, components/libminchassis/dynamic_loader.cc, unload_do_lock_provided_services):
+//  1. the server announces the unload (dynamic_loader_services_unload_notification): the
+//     reference cache puts the implementation name "mcp_guard" on the ignore list of every
+//     event channel (reference_cache/channel.cc, service_notification) and the server
+//     counts one consumer less for each event class (sql/reference_caching_setup.cc);
+//  2. it refuses the unload (error 3540) while a provided service is referenced: by
+//     component_mcp, and by every other session that has run a statement since the guard
+//     was installed, whose event cache holds the guard's services until that session
+//     ends when the guard was the only consumer;
+//  3. it calls deinit, and gives up (error 3538) if deinit fails.
+// Nothing undoes step 1 when step 2 or 3 fails: only a load notification does, and the
+// server sends one only after a successful INSTALL COMPONENT, which it refuses (error
+// 3529) while the component is loaded. Until an UNINSTALL COMPONENT succeeds and the
+// guard is installed again, or the server restarts, MCP sessions run unchecked under
+// variables that say the guard is on.
+// The guard is one of the consumers of that notification so that this state can at least
+// be seen: mcp.detached turns ON at step 1 and stays readable through every failure
+// (step 2 never reaches the guard otherwise), and the error log says what follows. A
+// shutdown unloads the same way, with no client thread: nothing is logged then.
+DEFINE_BOOL_METHOD(unload_notify, (const char **services, unsigned int count)) {
+  static constexpr std::string_view kOurs = ".mcp_guard";
+  bool ours = false;
+  for (unsigned int i = 0; i < count && !ours; ++i) {
+    const std::string_view name(services[i] ? services[i] : "");
+    ours = name.size() > kOurs.size() &&
+           name.compare(name.size() - kOurs.size(), kOurs.size(), kOurs) == 0;
+  }
+  if (!ours) return false;
+  detached = true;
+  if (log_bi != nullptr && current_thd_or_null() != nullptr)
+    LogEvent()
+        .type(LOG_TYPE_ERROR)
+        .prio(WARNING_LEVEL)
+        .errcode(kErLogPrintfMsg)
+        .subsys("mcp_guard")
+        .component("component: mcp_guard")
+        .message("mcp_guard: UNINSTALL COMPONENT: the server has taken the guard off its "
+                 "event channels, so MCP sessions are not restricted from here on. If the "
+                 "UNINSTALL fails, the guard stays loaded and still enforces nothing (status "
+                 "variable mcp.detached = ON) until an UNINSTALL COMPONENT succeeds and the "
+                 "guard is installed again, or the server restarts");
+  return false;
+}
+
+const char *mcp_guard_teardown_paused(bool watchdog_quiet);
 
 // Keeps this library mapped until the process exits, whatever the server unloads: for a
 // watchdog thread that has to be left behind inside a kill (StatementWatchdog::abandon).
@@ -1745,27 +1832,31 @@ bool pin_library() {
   return pinned;
 }
 
+// Undoes init. Returns nullptr, or what could not be undone: the caller must then fail.
 // The watchdog is paused first, which waits a bounded time for a kill in flight: on 8.4
 // deinit runs under the component registry's write lock, which a kill session needs,
 // so the kill may be waiting for this very uninstall and waiting for it without a bound
 // would hang the server; see StatementWatchdog::pause().
 // A kill that has not returned by then does not fail the deinit. A deinit that fails
-// leaves the guard installed in name only: the server takes a component off its event
-// channels before it calls deinit and does not put it back when the unload fails (see
-// StatementWatchdog::abandon()), so MCP sessions would run unchecked under variables
-// that say the guard is on. The same call is the server's shutdown (mysql_dynamic_
-// loader_imp::deinit), where a failure is final and the process then exits with the
-// watchdog thread alive. Nothing here tells the two apart, and both get the same: the
-// library is pinned and the worker abandoned, so the uninstall goes through and the
-// thread ends by itself when its kill returns, having sent nothing.
+// leaves the guard installed in name only (see unload_notify above). The same call is
+// the server's shutdown (mysql_dynamic_loader_imp::deinit), where a failure is final and
+// the process then exits with the watchdog thread alive. Nothing here tells the two
+// apart, and both get the same: the library is pinned and the worker abandoned, so the
+// uninstall goes through and the thread ends by itself when its kill returns, having
+// sent nothing.
 // If the library cannot be pinned the deinit does fail (the thread must not be left in
 // code the server is about to unmap); ~StatementWatchdog then covers the process exit.
 // A deinit that fails for another reason before the watchdog is stopped leaves it
 // running, so it is resumed.
-mysql_service_status_t mcp_guard_deinit() {
+const char *mcp_guard_teardown() {
   const bool quiet = statement_watchdog.pause();
   if (!quiet) {
-    if (!pin_library()) return 1;
+#ifdef MCP_GUARD_TEST_HOOKS
+    if (test_fail_deinit_at(1))
+      return "a watchdog kill session has not returned and the library could not be pinned";
+#endif
+    if (!pin_library())
+      return "a watchdog kill session has not returned and the library could not be pinned";
     if (log_bi != nullptr)
       LogEvent()
           .type(LOG_TYPE_ERROR)
@@ -1777,29 +1868,34 @@ mysql_service_status_t mcp_guard_deinit() {
                    "or shutdown; its thread is left to finish (it sends no KILL) and "
                    "component_mcp_guard.so stays mapped until the server exits");
   }
-  const mysql_service_status_t r = mcp_guard_deinit_paused(quiet);
-  if (r != 0 && quiet) statement_watchdog.resume();
-  return r;
+  const char *const what = mcp_guard_teardown_paused(quiet);
+  if (what != nullptr && quiet) statement_watchdog.resume();
+  return what;
 }
 
-mysql_service_status_t mcp_guard_deinit_paused(bool watchdog_quiet) {
+const char *mcp_guard_teardown_paused(bool watchdog_quiet) {
   // Variables first: if one cannot be unregistered the library stays loaded (its update
   // callback is still referenced), so keep everything else, including the session marker
   // the event callbacks enforce with, in place and fail.
-  if (unregister_sysvars()) return 1;
-  if (unregister_call_table()) return 1;  // its callbacks are in this library
+#ifdef MCP_GUARD_TEST_HOOKS
+  if (test_fail_deinit_at(2)) return "a system variable could not be unregistered";
+#endif
+  if (unregister_sysvars()) return "a system variable could not be unregistered";
+  // Its callbacks are in this library. The server drops the table like any other and
+  // waits for a session that holds a metadata lock on it (one that read it in a
+  // transaction still open), up to the lock_wait_timeout of the UNINSTALL's session.
+  if (unregister_call_table())
+    return "performance_schema.mcp_tool_calls could not be dropped";
   call_log.resize(0);
-  bool failed = false;
-  if (status_registered) {
-    if (mysql_service_status_variable_registration->unregister_variable(status_vars))
-      failed = true;
-    else
-      status_registered = false;
-  }
+  const char *failed = nullptr;
   if (session_slot != nullptr) {
-    if (mysql_service_mysql_thd_store->unregister_slot(session_slot))
-      failed = true;
-    else {
+    bool slot_failed = false;
+#ifdef MCP_GUARD_TEST_HOOKS
+    slot_failed = test_fail_deinit_at(3);
+#endif
+    if (slot_failed || mysql_service_mysql_thd_store->unregister_slot(session_slot)) {
+      failed = "the session slot could not be unregistered";
+    } else {
       session_slot = nullptr;
       if (watchdog_quiet)
         statement_watchdog.stop();
@@ -1807,17 +1903,53 @@ mysql_service_status_t mcp_guard_deinit_paused(bool watchdog_quiet) {
         statement_watchdog.abandon();
     }
   }
-  if (unregister_privileges()) failed = true;
+  if (unregister_privileges() && failed == nullptr)
+    failed = "a dynamic privilege could not be unregistered";
   if (max_execution_time_name != nullptr) {
     mysql_service_mysql_string_factory->destroy(max_execution_time_name);
     max_execution_time_name = nullptr;
   }
-  return failed ? 1 : 0;
+  // The status variables last, and only when nothing else is left: in every state a
+  // failure leaves, mcp.detached can still be read.
+  if (failed == nullptr && status_registered) {
+#ifdef MCP_GUARD_TEST_HOOKS
+    if (test_fail_deinit_at(4)) return "the status variables could not be unregistered";
+#endif
+    if (mysql_service_status_variable_registration->unregister_variable(status_vars))
+      failed = "the status variables could not be unregistered";
+    else
+      status_registered = false;
+  }
+  return failed;
+}
+
+// The component's deinit: an UNINSTALL COMPONENT, or the server's shutdown. A failure is
+// said in the error log, in words an operator can act on: the client only gets error
+// 3538 (or the server's own error for the step that failed), and nothing else shows that
+// the guard no longer enforces.
+mysql_service_status_t mcp_guard_deinit() {
+  const char *const what = mcp_guard_teardown();
+  if (what == nullptr) return 0;
+  if (log_bi != nullptr)
+    LogEvent()
+        .type(LOG_TYPE_ERROR)
+        .prio(ERROR_LEVEL)
+        .errcode(kErLogPrintfMsg)
+        .subsys("mcp_guard")
+        .component("component: mcp_guard")
+        .message("mcp_guard: the unload failed: %s. The guard stays loaded, but the server "
+                 "shows it no statement any more: MCP sessions are NOT restricted (status "
+                 "variable mcp.detached = ON). Repeat UNINSTALL COMPONENT "
+                 "'file://component_mcp_guard' until it succeeds, then INSTALL COMPONENT it "
+                 "again, or restart the server",
+                 what);
+  return 1;
 }
 
 mysql_service_status_t mcp_guard_init() {
   log_bi = mysql_service_log_builtins;
   log_bs = mysql_service_log_builtins_string;
+  detached = false;  // a library that stayed mapped (pin_library) is installed again
   static const char kName[] = "max_execution_time";
   if (mysql_service_mysql_string_converter->convert_from_buffer(
           &max_execution_time_name, kName, sizeof(kName) - 1, "latin1"))
@@ -1827,24 +1959,24 @@ mysql_service_status_t mcp_guard_init() {
                                                    &session_slot) ||
       register_sysvars() ||
       mysql_service_status_variable_registration->register_variable(status_vars)) {
-    mcp_guard_deinit();
+    mcp_guard_teardown();
     return 1;
   }
   status_registered = true;
   call_log.resize(opt_tool_calls_history_size);
   if (register_call_table()) {
-    mcp_guard_deinit();
+    mcp_guard_teardown();
     return 1;
   }
   read_lower_case_table_names();
   if (!read_running_server_version_id()) {
-    mcp_guard_deinit();
+    mcp_guard_teardown();
     return 1;
   }
   if (!statement_watchdog.start()) {
     // The watchdog thread could not be created: fail the component's init cleanly rather
     // than let std::thread's exception escape into mysqld.
-    mcp_guard_deinit();
+    mcp_guard_teardown();
     return 1;
   }
   return 0;
@@ -1859,6 +1991,8 @@ IMPLEMENTS_SERVICE_EVENT_TRACKING_CONNECTION(mcp_guard);
 IMPLEMENTS_SERVICE_EVENT_TRACKING_GLOBAL_VARIABLE(mcp_guard);
 IMPLEMENTS_SERVICE_EVENT_TRACKING_QUERY(mcp_guard);
 IMPLEMENTS_SERVICE_EVENT_TRACKING_TABLE_ACCESS(mcp_guard);
+BEGIN_SERVICE_IMPLEMENTATION(mcp_guard, dynamic_loader_services_unload_notification)
+unload_notify END_SERVICE_IMPLEMENTATION();
 
 BEGIN_COMPONENT_PROVIDES(mcp_guard)
 #ifndef MCP_GUARD_READS_SESSION_VARIABLES
@@ -1867,7 +2001,9 @@ PROVIDES_SERVICE_EVENT_TRACKING_COMMAND(mcp_guard),
     PROVIDES_SERVICE_EVENT_TRACKING_CONNECTION(mcp_guard),
     PROVIDES_SERVICE_EVENT_TRACKING_GLOBAL_VARIABLE(mcp_guard),
     PROVIDES_SERVICE_EVENT_TRACKING_QUERY(mcp_guard),
-    PROVIDES_SERVICE_EVENT_TRACKING_TABLE_ACCESS(mcp_guard), END_COMPONENT_PROVIDES();
+    PROVIDES_SERVICE_EVENT_TRACKING_TABLE_ACCESS(mcp_guard),
+    PROVIDES_SERVICE(mcp_guard, dynamic_loader_services_unload_notification),
+    END_COMPONENT_PROVIDES();
 
 BEGIN_COMPONENT_REQUIRES(mcp_guard)
 REQUIRES_SERVICE(dynamic_privilege_register), REQUIRES_SERVICE(global_grants_check),
