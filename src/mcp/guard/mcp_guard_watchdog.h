@@ -50,8 +50,9 @@ namespace mcp_guard {
 // whatever that connection runs when it arrives; if N has ended and N+1 has started,
 // N+1. The server protects a statement from a kill that arrives before it starts (the
 // flag is cleared after the statement end event, sql_parse.cc mysql_execute_command, and
-// at the start of the next command, dispatch_command), so the kill is harmless exactly
-// when it arrives no later than N's end event, which is where remove() is called from.
+// at the start of the next command, dispatch_command; a connection that waits for its
+// next command does not take the flag at all, THD::awake), so the kill is harmless when
+// it arrives no later than N's end event, which is where remove() is called from.
 //
 // Both hold with a gate around the one step that matters (KillGate): the kill function
 // calls admit() immediately before it sends the KILL, on a session that is already
@@ -62,18 +63,30 @@ namespace mcp_guard {
 //     remove() marks its ticket cancelled and returns at once; the kill is refused at
 //     the gate when it gets there and no KILL is sent.
 //   - A kill that has been admitted is executing its KILL statement, on an open session,
-//     with nothing left to acquire. remove() waits for it, so it arrives during N's end
-//     event, as before.
+//     with, ordinarily, nothing left to acquire. remove() waits for it, so it arrives
+//     during N's end event, as before.
 // That second wait is bounded all the same (Timing::land_wait): the server gives no
-// guarantee about what a statement in flight may wait for, and an unbounded wait here is
-// a server that hangs. If the bound expires, remove() returns false and the KILL for N
-// can still arrive later, on a later statement of the connection. The caller then
-// refuses that connection's statements until landing(ticket) is false, so the late KILL
-// meets a refusal, not a running statement. What is left: a KILL that arrives after the
-// server began a command and before the guard is asked about its statement (while the
-// statement is parsed) interrupts that statement, with the server's own "Query
-// execution was interrupted" error. It takes a KILL statement that executes for longer
+// guarantee about what a statement in flight may wait for (the registry again, for one:
+// a session's event caches are filled anew from it at the first event after a component
+// that listens to events was loaded or unloaded, reference_cache cache.cc), and an
+// unbounded wait here is a server that hangs. If the bound expires, remove() returns
+// false and the KILL for N can still arrive later, on a later statement of the
+// connection. The caller then refuses that connection's statements until
+// landing(ticket) is false, so the late KILL meets a refusal, not a running statement.
+// That leaves the KILL that arrives after the server last cleared the flag for a
+// statement (at the start of its command or, for a later statement of a multi-statement
+// packet, at the end of the one before) and before the guard is asked about that
+// statement, which is while it is parsed: it has returned by then, landing(ticket) is
+// false, and the server would interrupt the statement ("Query execution was
+// interrupted", 1317). Its flag is still on the session, though, and the caller reads
+// it: when landing(ticket) has become false and the flag is set, it refuses that one
+// statement too, before it runs. It takes a KILL statement that executes for longer
 // than land_wait and returns within that one window.
+// What is left is what the caller is not asked about. A command that raises no
+// statement event (COM_STMT_PREPARE) can be interrupted by a late KILL that arrives
+// during it. And in a multi-statement packet, a late KILL that arrives between a
+// statement's end and the server's look at the flag before the next one
+// (dispatch_command's loop) ends the packet there: the statements after it are not run.
 //
 // A ticket is not trusted to be removed. The server does not always report a statement's
 // end (none is raised when another audit consumer refuses the same start, nor on some
