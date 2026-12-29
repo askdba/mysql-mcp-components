@@ -2,7 +2,7 @@
 
 ## Supported versions
 
-Security fixes are developed on `main` and released in the newest 1.0.x release. Only the latest release receives security support. Builds must match the exact MySQL patch release; a component built for another patch release is unsupported and may be unsafe to load.
+Security fixes are developed on `main` and released in the newest release. Only the latest release receives security support. Builds must match the exact MySQL patch release; a component built for another patch release is unsupported and may be unsafe to load.
 
 ## Report a vulnerability privately
 
