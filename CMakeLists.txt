@@ -13,6 +13,8 @@ project(MySQLMcpComponents LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
+option(MCP_GUARD_TEST_HOOKS "Test-only fault injection sysvars: kill-identity mismatch, dropped statement end (never for release artifacts)" OFF)
+
 if(NOT DEFINED MYSQL_SOURCE_DIR OR
    NOT EXISTS "${MYSQL_SOURCE_DIR}/include/mysql/components/component_implementation.h")
   message(FATAL_ERROR
@@ -56,6 +58,11 @@ endfunction()
 
 add_library(component_mcp_guard SHARED src/mcp/guard/component_mcp_guard.cc)
 mcp_component(component_mcp_guard)
+if(MCP_GUARD_TEST_HOOKS)
+  target_compile_definitions(component_mcp_guard PRIVATE MCP_GUARD_TEST_HOOKS=1)
+endif()
+find_package(Threads REQUIRED)
+target_link_libraries(component_mcp_guard PRIVATE Threads::Threads)
 install(TARGETS component_mcp_guard
   LIBRARY DESTINATION lib/plugin
   RUNTIME DESTINATION lib/plugin)
@@ -63,7 +70,6 @@ install(FILES src/mcp/guard/mcp_guard.json DESTINATION share/mysql/component)
 
 # Test only, not installed: runs SQL in impersonated command-service sessions, as
 # component_mcp does, for scripts/test-mcp-guard.sh.
-find_package(Threads REQUIRED)
 add_library(component_mcp_session_probe SHARED src/mcp/guard/test/component_mcp_session_probe.cc)
 mcp_component(component_mcp_session_probe)
 target_link_libraries(component_mcp_session_probe PRIVATE Threads::Threads)

@@ -60,7 +60,7 @@ GRANT EXECUTE ON mysql_mcp.* TO mcp@'%'; GRANT MCP_USER ON *.* TO mcp@'%';
 CREATE USER app@'%' IDENTIFIED BY 'p'; GRANT SELECT, INSERT ON d1.* TO app@'%'; GRANT EXECUTE ON mysql_mcp.* TO app@'%';"
 expect "install component_mcp" "$(sql "INSTALL COMPONENT 'file://component_mcp' SET GLOBAL mcp_http.port = 33480, GLOBAL mcp_http.account = 'mcp@%', GLOBAL mcp_http.token_sha256 = '$TOKEN_HEX'")" "^$"
 
-expect "the token hash is not readable by other accounts" "$(docker exec -i "$C" mysql -h127.0.0.1 -umcp -pp -N -e "SELECT @@mcp_http.token_sha256" 2>&1 | grep -v "Using a password")" "ERROR.*SENSITIVE_VARIABLES_OBSERVER"
+expect "the token hash is not readable by other accounts" "$(docker exec -i "$C" mysql --default-character-set=utf8mb4 -h127.0.0.1 -umcp -pp -N -e "SELECT @@mcp_http.token_sha256" 2>&1 | grep -v "Using a password")" "ERROR.*SENSITIVE_VARIABLES_OBSERVER"
 expect "no token: 401" "$(rpc '' '{"jsonrpc":"2.0","id":1,"method":"ping"}')" "^401$"
 expect "wrong token: 401" "$(rpc nope '{"jsonrpc":"2.0","id":1,"method":"ping"}')" "^401$"
 # DNS rebinding: a browser request carries its page's Origin; none is allowed by default.
@@ -157,6 +157,14 @@ expect "run_query read as the mapped account" "$(call run_query '{"sql":"SELECT 
 # Phase 4 exit criterion: the guard's policy reaches run_query in impersonated sessions.
 expect "guard: an MCP account's write is refused" "$(call run_query '{"sql":"INSERT INTO d1.t VALUES (2)"}')" 'Error 1290: [^"]*mcp.read_only[^"]*"}],"isError":true'
 expect "guard: mysql schema refused" "$(call run_query '{"sql":"SELECT COUNT(*) FROM mysql.user"}')" 'Error 1290: [^"]*mcp.deny_system_schemas[^"]*"}],"isError":true'
+expect "guard: caller-supplied tool-call label refused" "$(call run_query '{"sql":"/* mcp:tool=forged req=f10 */ SELECT 1"}')" 'caller-supplied MCP tool-call label.*"isError":true'
+# The server strips leading whitespace before the guard reads the label, so the endpoint
+# must look past it too.
+expect "guard: caller-supplied label after leading whitespace refused" "$(call run_query '{"sql":" \n\t/* mcp:tool=forged req=f11 */ SELECT 1"}')" 'caller-supplied MCP tool-call label.*"isError":true'
+expect "guard: no tool call recorded under a forged label" "$(sql "SELECT COUNT(*) FROM performance_schema.mcp_tool_calls WHERE TOOL = 'forged'")" "^0$"
+expect "a comment that is not a label is still accepted" "$(call run_query '{"sql":" /* note */ SELECT 41 + 1"}')" '42'
+expect "guard: forged tool-call label records no telemetry" "$(sql "SELECT COUNT(*) FROM performance_schema.mcp_tool_calls WHERE REQUEST_ID='f10'")" "^0$"
+expect "run_query still accepts an ordinary comment" "$(call run_query '{"sql":"/* ordinary comment */ SELECT 1 AS one"}')" 'one\\":\\"1\\".*"isError":false'
 expect "multi-statement is a parse error" "$(call run_query '{"sql":"SELECT 1; INSERT INTO d1.t VALUES (3)"}')" 'Error 1064: .*"isError":true'
 expect "server alive" "$(alive)" "^up$"
 expect "nothing written" "$(sql "SELECT GROUP_CONCAT(i) FROM d1.t")" "^1$"
