@@ -749,7 +749,11 @@ struct SessionState {
   unsigned long long call_seq = 0;  // performance_schema.mcp_tool_calls row of the current call
   std::string call_tool, call_req;  // its tool and request id
   bool in_call_statement = false;   // a labeled top-level statement is running
-  uint64_t watch_ticket = 0;        // statement watchdog registration, or 0
+  // Statement watchdog registration, or 0. The watchdog can have dropped it meanwhile
+  // (StatementWatchdog: idle connection, give-up, identity mismatch); the number stays
+  // here until the statement's end or the heal at the next top-level start, which asks
+  // the watchdog whether it was dropped as idle.
+  uint64_t watch_ticket = 0;
   // The ticket of an earlier statement whose KILL was executing when the statement ended
   // and had not returned when the guard stopped waiting for it (StatementWatchdog::
   // remove() returned false), or 0. That KILL can still arrive, on whatever the session
@@ -1524,6 +1528,19 @@ bool Event_tracking_query_implementation::callback(const mysql_event_tracking_qu
     // statement is taken for its prepared statement once (it runs under the old
     // deadline, so it can only be stopped early, and is checked as prepared text); the
     // statement after that heals.
+    // Unless there is no old deadline any more: the watchdog drops a ticket whose
+    // connection it finds running no statement (the lost end, on a connection that
+    // then waited past the deadline), and the statement taken for the prepared one then
+    // ran under a ticket that was gone, and registered none: DO SLEEP(n) ran its full
+    // time. A connection seen idle has nothing open, EXECUTE included, so this start
+    // is a new client statement. (A ticket the watchdog gave up after its 120 KILLs, or
+    // dropped for an identity mismatch, is not this case: that statement may still be
+    // running, and what it runs stays without a deadline with it.)
+    if (state->watch_ticket != 0 && statement_watchdog.retired_idle(state->watch_ticket)) {
+      unwatch(state, data->connection_id);  // nothing to wait for: it only forgets
+      state->nesting = 0;
+      state->execute_pending = false;
+    }
     const bool inside_open = state->nesting > 0;
     if (inside_open) prepared_text = true;  // fail closed, also for the left-over case
     if (!(inside_open && state->execute_pending)) {

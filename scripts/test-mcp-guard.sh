@@ -826,6 +826,49 @@ if has_test_hook test_drop_statement_end; then
 else
 	skip "lost statement end, idle connection (2 checks)" "guard built without MCP_GUARD_TEST_HOOKS: mcp.test_drop_statement_end does not exist"
 fi
+# --- ... and the lost end was an EXECUTE's: the next statement must not run under its ticket ----
+# An EXECUTE that loses its end before its prepared statement starts leaves the guard
+# expecting that start, so the connection's next statement is taken for it and runs under
+# the EXECUTE's ticket instead of registering. On a connection that idles past the floor
+# first, the watchdog has dropped that ticket by then (above): the statement ran with no
+# deadline at all, a DO SLEEP(4) for its 4 s. The EXECUTE here names no prepared statement,
+# so it fails after the guard admitted it and nothing clears the expectation; the client
+# prints its error 1243, which is how the test knows it has run without sending the
+# connection another statement.
+if has_test_hook test_drop_statement_end; then
+	kills() { sql "SHOW GLOBAL STATUS LIKE 'mcp.watchdog_kills'" | cut -f2; }
+	exe_dir=$(mktemp -d)
+	mkfifo "$exe_dir/in"
+	docker exec -i "$CNAME" mysql --default-character-set=utf8mb4 -h127.0.0.1 -umcp -p${MCP_PASS} -N --batch --force --unbuffered <"$exe_dir/in" >"$exe_dir/out" 2>&1 &
+	exe=$!
+	exec 4>"$exe_dir/in"
+	sql "SET GLOBAL mcp.test_drop_statement_end = ON" >/dev/null
+	kills_before=$(kills)
+	printf "EXECUTE zz_no_such_statement;\n" >&4
+	for _ in $(seq 1 50); do grep -q '^ERROR 1243 ' "$exe_dir/out" && break; sleep 0.2; done
+	sql "SET GLOBAL mcp.test_drop_statement_end = OFF" >/dev/null
+	sleep 3
+	kills_idle=$(kills)
+	if grep -q '^ERROR 1243 ' "$exe_dir/out" && [ -n "$kills_before" ] && [ "$kills_idle" = "$kills_before" ]; then
+		ok "lost EXECUTE end, idle connection: the EXECUTE ran, and no KILL QUERY is sent at the connection"
+	else
+		bad "lost EXECUTE end, idle connection: the EXECUTE ran, and no KILL QUERY is sent at the connection" "mcp.watchdog_kills $kills_before -> $kills_idle, out: $(tr '\n' ' ' <"$exe_dir/out" | head -c 200)"
+	fi
+	start=$(date +%s)
+	printf "DO SLEEP(4);\nSELECT 'end';\n" >&4
+	exec 4>&-
+	wait "$exe"
+	took=$(($(date +%s) - start))
+	kills_after=$(kills)
+	if [ "$took" -le 2 ] && [ "$kills_after" = "$((kills_idle + 1))" ] && grep -q '^end$' "$exe_dir/out"; then
+		ok "lost EXECUTE end, idle connection: its next statement is watched, and stopped by one KILL (${took}s)"
+	else
+		bad "lost EXECUTE end, idle connection: its next statement is watched, and stopped by one KILL" "DO SLEEP(4) took ${took}s, mcp.watchdog_kills $kills_idle -> $kills_after"
+	fi
+	rm -rf "$exe_dir"
+else
+	skip "lost EXECUTE end, idle connection (2 checks)" "guard built without MCP_GUARD_TEST_HOOKS: mcp.test_drop_statement_end does not exist"
+fi
 # --- many statements expire at once (maintainer: the watchdog was never stress-run) -----------
 # 20 sessions each start DO SLEEP(90) under a raised 8 s floor. A startup barrier first
 # proves all 20 statements are active at once (slow docker exec startup or early kills
