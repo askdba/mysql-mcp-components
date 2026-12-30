@@ -232,12 +232,14 @@ class StatementWatchdog {
 
   // Plain function pointers: thread_init and thread_end run on the worker around its
   // loop (either may be null); kill runs on the worker with no lock held, and so does
-  // slowed (may be null), which is told of a ticket that has had Timing::max_kills KILLs.
+  // slowed (may be null), which is told of a ticket that has had Timing::max_kills KILLs,
+  // with the two values that were in effect for it: how many KILLs that was, and the
+  // interval its next ones come at.
   struct Hooks {
     void (*thread_init)() = nullptr;
     void (*thread_end)() = nullptr;
     KillResult (*kill)(const Target &, KillGate &) = nullptr;
-    void (*slowed)(const Target &) = nullptr;
+    void (*slowed)(const Target &, unsigned kills, std::chrono::milliseconds interval) = nullptr;
   };
 
   explicit StatementWatchdog(Hooks hooks) : StatementWatchdog(hooks, Timing()) {}
@@ -510,6 +512,8 @@ class StatementWatchdog {
         lock.lock();
         it = s->entries.find(ticket);
         bool slowed = false;
+        unsigned slowed_kills = 0;
+        std::chrono::milliseconds slowed_interval{0};
         if (it != s->entries.end()) {
           it->second.admitted = false;
           const bool idle = r == KillResult::kIdle && !it->second.reused;
@@ -525,6 +529,10 @@ class StatementWatchdog {
             it->second.busy = false;
             if (r == KillResult::kSent || r == KillResult::kDenied)
               slowed = ++it->second.kills == s->timing.max_kills;
+            if (slowed) {  // as they are now: test_set_slowdown() may change them
+              slowed_kills = it->second.kills;
+              slowed_interval = s->timing.slow_rekill;
+            }
             // A kIdle that was not acted on (see retired_idle()) is looked at again soon.
             if (r != KillResult::kCancelled)
               it->second.next =
@@ -538,7 +546,7 @@ class StatementWatchdog {
         s->cv.notify_all();
         if (slowed && s->hooks.slowed != nullptr) {
           lock.unlock();
-          s->hooks.slowed(target);
+          s->hooks.slowed(target, slowed_kills, slowed_interval);
           lock.lock();
         }
       }

@@ -810,13 +810,17 @@ KillResult kill_query(const StatementWatchdog::Target &e, StatementWatchdog::Kil
   return KillResult::kRetry;
 }
 
-// A ticket that has had StatementWatchdog::Timing::max_kills KILLs (Hooks::slowed).
-void watchdog_slowed(const StatementWatchdog::Target &e) {
-  const StatementWatchdog::Timing timing;
+// A ticket that has had StatementWatchdog::Timing::max_kills KILLs (Hooks::slowed). The
+// numbers are the ones the watchdog went by, which are not the defaults in a test build
+// with mcp.test_slow_rekill_ms set.
+void watchdog_slowed(const StatementWatchdog::Target &e, unsigned kills,
+                     std::chrono::milliseconds interval) {
+  const auto ms = interval.count();
   log_watchdog(e.connection_id,
-               "the statement is still registered after " + std::to_string(timing.max_kills) +
+               "the statement is still registered after " + std::to_string(kills) +
                    " KILL QUERY statements; from now on one is sent every " +
-                   std::to_string(timing.slow_rekill.count() / 1000) + " s");
+                   (ms % 1000 == 0 ? std::to_string(ms / 1000) + " s"
+                                   : std::to_string(ms) + " ms"));
 }
 
 void watchdog_thread_init() { mysql_service_mysql_command_thread->init(); }
@@ -897,16 +901,6 @@ mysql_thd_store_slot session_slot = nullptr;
 // with an impersonated account) are classified at their first statement.
 SessionState not_mcp_marker;
 SessionState *const kNotMcp = &not_mcp_marker;
-
-// The errors a prepared statement's execution ends with when its EXECUTE is about to run
-// it again (sql_prepare.cc Prepared_statement::execute_loop, the same on 8.4.11 and
-// 26.10.0): ER_NEED_REPREPARE, after a table it uses was changed (up to three times), and
-// the two that move it between the primary and a secondary engine,
-// ER_PREPARE_FOR_SECONDARY_ENGINE and ER_PREPARE_FOR_PRIMARY_ENGINE. Each execution
-// raises its own top-level start and end, the end with that error as its status.
-bool execution_is_run_again(int status) {
-  return status == 1615 || status == 13359 || status == 13775;
-}
 
 // The session's watched statement has ended (or lost its end): drop its ticket. See
 // StatementWatchdog for what this waits for, and for the one case in which the
@@ -1572,7 +1566,7 @@ bool Event_tracking_query_implementation::callback(const mysql_event_tracking_qu
       // performance_schema.mcp_tool_calls: likewise, only the outermost statement's end
       // ends the labeled statement, with that statement's status (see the start below).
       track_statement_end(state, data->status);
-    } else if (execution_is_run_again(data->status)) {
+    } else if (mcp_guard::execution_is_run_again(data->status)) {
       // The prepared statement of an EXECUTE that is still open ended with an error
       // after which the server runs it again: another top-level start follows inside
       // the open statement. Taking that one for a new client statement dropped the

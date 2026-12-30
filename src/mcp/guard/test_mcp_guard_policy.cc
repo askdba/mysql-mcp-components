@@ -2207,6 +2207,17 @@ int main() {
     }
   }
 
+  // The statuses after which the server runs a prepared statement again inside its
+  // EXECUTE. Only the first can be produced on a community server (the lifecycle test
+  // does); the other two need a secondary engine, which the official images do not have.
+  if (!execution_is_run_again(1615) || !execution_is_run_again(13359) ||
+      !execution_is_run_again(13775) || execution_is_run_again(0) ||
+      execution_is_run_again(1317) || execution_is_run_again(3024) ||
+      execution_is_run_again(1290) || execution_is_run_again(13360)) {
+    std::printf("FAIL execution_is_run_again\n");
+    ++failures;
+  }
+
   std::printf("%s (%d failures)\n", failures ? "FAILED" : "ok", failures);
   return failures ? 1 : 0;
 }

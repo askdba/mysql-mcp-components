@@ -1,7 +1,8 @@
 name: CI
 
-# component_mcp_guard on each supported MySQL release, component_mcp on 26.10 (end to end and
-# MCP conformance), the SQL tool pack on MySQL and MariaDB, and the mysql-mcp image.
+# component_mcp_guard on each supported MySQL release, its statement watchdog under the
+# sanitizers, component_mcp on 26.10 (end to end and MCP conformance), the SQL tool pack on
+# MySQL and MariaDB, and the mysql-mcp image.
 
 on:
   push:
@@ -77,6 +78,47 @@ jobs:
           docker build -f docker/mysql-mcp/Dockerfile --build-arg MYSQL_VERSION="$MYSQL_VERSION" \
             --build-arg TARGETARCH=amd64 -t "mysql-mcp-smoke:$MYSQL_VERSION" .
           scripts/test-mysql-mcp-image.sh "mysql-mcp-smoke:$MYSQL_VERSION"
+
+  mcp-guard-watchdog:
+    # The guard's statement watchdog on its own (src/mcp/guard/mcp_guard_watchdog.h has no
+    # server headers), against a kill function that blocks: once per run, not per MySQL
+    # version. Built as the policy unit test is, with and without the test hooks, then under
+    # ThreadSanitizer and under AddressSanitizer with UndefinedBehaviorSanitizer. A run
+    # takes about 10 s; the timeouts are for a watchdog that hangs.
+    name: mcp-guard-watchdog
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      TEST_SRC: src/mcp/guard/test_mcp_guard_watchdog.cc
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Watchdog test
+        run: |
+          g++ -std=c++17 -Wall -Wextra -Werror -pthread -o /tmp/test_mcp_guard_watchdog "$TEST_SRC"
+          timeout 300 /tmp/test_mcp_guard_watchdog
+          g++ -std=c++17 -Wall -Wextra -Werror -pthread -DMCP_GUARD_TEST_HOOKS -o /tmp/test_mcp_guard_watchdog_hooks "$TEST_SRC"
+          timeout 300 /tmp/test_mcp_guard_watchdog_hooks
+
+      # setarch -R (no address space randomization): with the mmap_rnd_bits of recent
+      # Ubuntu kernels ThreadSanitizer cannot place its shadow memory and stops with
+      # "FATAL: ThreadSanitizer: unexpected memory mapping".
+      - name: Watchdog test under ThreadSanitizer
+        env:
+          TSAN_OPTIONS: halt_on_error=1
+        run: |
+          g++ -std=c++17 -O1 -g -fsanitize=thread -pthread -DMCP_GUARD_TEST_HOOKS -o /tmp/test_mcp_guard_watchdog_tsan "$TEST_SRC"
+          timeout 300 setarch "$(uname -m)" -R /tmp/test_mcp_guard_watchdog_tsan
+
+      - name: Watchdog test under AddressSanitizer and UndefinedBehaviorSanitizer
+        env:
+          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+        run: |
+          g++ -std=c++17 -O1 -g -fsanitize=address,undefined -pthread -DMCP_GUARD_TEST_HOOKS -o /tmp/test_mcp_guard_watchdog_asan "$TEST_SRC"
+          timeout 300 /tmp/test_mcp_guard_watchdog_asan
 
   mcp-endpoint:
     # component_mcp, built in the MySQL 26.10 tree with the Router HTTP libraries, tested end to

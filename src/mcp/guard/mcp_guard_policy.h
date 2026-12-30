@@ -1306,6 +1306,16 @@ inline const char *table_violation(const TablePolicy &p, std::string_view db, st
   return nullptr;
 }
 
+// The errors a prepared statement's execution ends with when its EXECUTE is about to run
+// it again (sql_prepare.cc Prepared_statement::execute_loop, the same on 8.4.11 and
+// 26.10.0): ER_NEED_REPREPARE, after a table it uses was changed (up to three times), and
+// the two that move it between the primary and a secondary engine,
+// ER_PREPARE_FOR_SECONDARY_ENGINE and ER_PREPARE_FOR_PRIMARY_ENGINE. Each execution
+// raises its own top-level start and end, the end with that error as its status.
+inline bool execution_is_run_again(int status) {
+  return status == 1615 || status == 13359 || status == 13775;
+}
+
 }  // namespace mcp_guard
 
 #endif  // MCP_GUARD_POLICY_H
