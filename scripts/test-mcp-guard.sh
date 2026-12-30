@@ -167,10 +167,21 @@ expect "upgrade: the error log line of that refusal says to re-import mysql_mcp.
 expect "upgrade: mcp: a call with ASCII arguments runs" "$(mcp "CALL mysql_mcp.list_tables('d1')")" "^t	"
 # Having called a routine of that pack, the session has run statements under latin1: its
 # own prepared statements with non-ASCII text are refused from then on (here the EXECUTE,
-# once), while its other statements run.
-up_out=$(printf "CALL mysql_mcp.list_tables('d1');\nPREPARE zz_up FROM 'SELECT ''%s''';\nEXECUTE zz_up;\nSELECT '%s';\nSELECT 'end';\n" "$up_arg" "$up_arg" |
+# line 3 of the input, once), while its other statements run. The two statements return
+# different rows, so that the one that ran is told from the one that was refused: the
+# direct SELECT's row must be there, the prepared one's must not, and the one error must
+# be the EXECUTE's.
+up_out=$(printf "CALL mysql_mcp.list_tables('d1');\nPREPARE zz_up FROM 'SELECT ''prepared-%s''';\nEXECUTE zz_up;\nSELECT 'direct-%s';\nSELECT 'end';\n" "$up_arg" "$up_arg" |
 	docker exec -i "$CNAME" mysql --default-character-set=utf8mb4 -h127.0.0.1 -umcp -p${MCP_PASS} -N --batch --force 2>&1 | grep -v "Using a password")
-if [ "$(printf '%s\n' "$up_out" | grep -c 'ERROR 1290 .*mcp\.read_only')" = 1 ] && [ "$(printf '%s\n' "$up_out" | grep -c '^ERROR')" = 1 ] && [ "$(printf '%s\n' "$up_out" | grep -cx "$up_arg")" = 1 ] && [ "$(printf '%s\n' "$up_out" | tail -1)" = "end" ]; then
+# up_only_execute_refused OUTPUT ARG: of the five statements above only the EXECUTE failed.
+up_only_execute_refused() {
+	[ "$(printf '%s\n' "$1" | grep -c '^ERROR')" = 1 ] &&
+		[ "$(printf '%s\n' "$1" | grep -c '^ERROR 1290 .* at line 3: .*mcp\.read_only')" = 1 ] &&
+		[ "$(printf '%s\n' "$1" | grep -cx "direct-$2")" = 1 ] &&
+		[ "$(printf '%s\n' "$1" | grep -c "prepared-")" = 0 ] &&
+		[ "$(printf '%s\n' "$1" | tail -1)" = "end" ]
+}
+if up_only_execute_refused "$up_out" "$up_arg"; then
 	ok "upgrade: mcp: after a call of that pack the session's prepared statement with non-ASCII text is refused, its other statements run"
 else
 	bad "upgrade: mcp: after a call of that pack the session's prepared statement with non-ASCII text is refused, its other statements run" "got: $(printf '%s' "$up_out" | tr '\n' ' ' | head -c 300)"

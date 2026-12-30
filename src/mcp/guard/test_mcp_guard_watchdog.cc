@@ -28,6 +28,18 @@
 // happening quickly: what must not be waited for is blocked for good or is a minute
 // long while the check allows seconds, and what must take at least an interval is
 // measured between the kills themselves.
+//
+// Nor does one depend on this thread being quick (it stalls for tens of milliseconds at
+// a time under ThreadSanitizer on a shared machine, and the worker retries after 10):
+//   - The fake kill reads what it is to do before it shows that it has started, so a
+//     scenario may change the mode as soon as it has seen the kill in `entered`, and a
+//     ticket is added only once the mode is the one its kills are to find.
+//   - A counter is waited for with >= where a retry can take it further; where the
+//     exact number is the point, the worker is brought to rest first (paused(),
+//     settled()) and the number is read then.
+//   - retired_idle() is what a caller asks as it starts a statement, and the worker
+//     acts on it (a kIdle of the kill in flight is not acted on): it is asked where a
+//     scenario has a statement start, once, and not polled to see how far the worker is.
 
 #include "mcp_guard_watchdog.h"
 
@@ -82,7 +94,9 @@ struct Latch {
   }
 };
 
-// What the fake kill function does; it reads the mode once, as it starts.
+// What the fake kill function does; it reads the mode once, as it starts, before it
+// counts itself in `entered`: the mode a scenario sets after it has seen a kill there is
+// the next kill's.
 enum Mode {
   kPlain,            // admitted, sent after plain_kill_ms
   kBlockBeforeGate,  // blocked while it connects, before its gate
@@ -145,8 +159,8 @@ static long shortest_gap_ms(size_t from) {
 
 static KillResult fake_kill(const StatementWatchdog::Target &target,
                             StatementWatchdog::KillGate &gate) {
-  ++entered;
   const int m = mode.load();
+  ++entered;
   if (m == kBlockBeforeGate) latch.wait();
   if (m == kIdleNow || m == kIdleBlocked) {
     if (m == kIdleBlocked) latch.wait();
@@ -244,6 +258,22 @@ static bool wait_for(const std::function<bool()> &f, int ms = 10000) {
     if (ms_since(t0) > ms) return false;
     std::this_thread::sleep_for(milliseconds(1));
   }
+  return true;
+}
+// The worker at rest, for a count or an answer that must not change under the check. Both
+// wait for the batch of kills the worker is in, the worker having acted on what they
+// returned, and have no other effect on a ticket. (pause() returns at once when the
+// worker is in no kill, also when one is due and not started: to wait for a certain kill,
+// see it in `entered` or `returned` first.) pause() gives up after pause_wait, so it is
+// asked again: a worker that is slow is not one that is blocked.
+// paused(): and it starts no kill until resume().
+static bool paused(StatementWatchdog &w) {
+  return wait_for([&] { return w.pause(); });
+}
+// settled(): and it goes on.
+static bool settled(StatementWatchdog &w) {
+  if (!paused(w)) return false;
+  w.resume();
   return true;
 }
 // Tickets start at 1 in every watchdog: forget the previous scenario's.
@@ -427,13 +457,19 @@ static void abandoned_worker_sends_no_kill() {
   w.abandon();
   w.abandon();  // and again: nothing to do
   w.stop();
-  // Reinstalled while the abandoned worker is still blocked: a second worker runs.
+  // Reinstalled while the abandoned worker is still blocked: a second worker runs. Its
+  // kills are plain ones from the first (the blocked kill function has read its mode):
+  // set after the ticket was added, the new worker's kill could find the old mode and
+  // wait on the same latch.
+  mode = kPlain;
   CHECK(w.start(), "start() makes a new worker");
   const uint64_t m = w.add(12, "u@h", 10);
-  mode = kPlain;  // (the blocked kill function has read its mode)
   CHECK(wait_for([] { return admitted_count.load() >= 1; }),
         "the new worker kills other statements");
   CHECK(w.remove(m), "remove");
+  // The new worker has nothing left to kill, or to be refused, once it is through with
+  // the kill it may be in: what is counted from here on is the abandoned worker's.
+  CHECK(settled(w), "the new worker is through with that statement's kills");
   const int admitted_before = admitted_count.load(), refused_before = refused_count.load();
   latch.release();
   CHECK(wait_for([&] { return refused_count.load() == refused_before + 1; }),
@@ -547,8 +583,11 @@ static void slowed_down_after_max_kills() {
   CHECK(gap >= 150, "at the slow interval, not the rekill interval");
   CHECK(slowed_calls() == 1, "the hook is called once");
   CHECK(!w.retired_idle(n), "a slowed ticket is registered, not retired");
+  // Between two kills: one in flight is landing, rightly, and would be counted late.
+  CHECK(paused(w), "pause between two kills");
   CHECK(!w.landing(n) && w.remove(n), "the statement's end removes it");
   const int at_end = entered.load();
+  w.resume();
   std::this_thread::sleep_for(milliseconds(350));
   CHECK(entered.load() == at_end, "no kill after its end");
   CHECK(w.pause(), "pause");
@@ -605,8 +644,12 @@ static void refused_kills_count_and_are_retried() {
   CHECK(wait_for([&] { return admitted_count.load() > denied_until + 1; }),
         "and a later one reaches the statement");
   CHECK(slowed_calls() == 1, "the hook was called once");
+  // Between two kills: one that was started and had not counted itself would be
+  // counted after its statement's end.
+  CHECK(paused(w), "pause between two kills");
   CHECK(w.remove(n), "remove");
   const int at_end = entered.load();
+  w.resume();
   std::this_thread::sleep_for(milliseconds(250));
   CHECK(entered.load() == at_end, "no kill after that");
   CHECK(w.pause(), "pause");
@@ -627,7 +670,9 @@ static void slowed_ticket_can_still_be_dropped() {
   const uint64_t n = w.add(45, "u@h", 1);
   CHECK(wait_for([] { return slowed_calls() == 1; }), "slowed down");
   mode = kIdleNow;  // its statement ended unreported, and the connection waits
-  CHECK(wait_for([&] { return w.retired_idle(n); }), "dropped as idle at the next look");
+  CHECK(wait_for([] { return idle_registered.load() >= 1; }), "a kill sees it idle");
+  CHECK(settled(w) && idle_reports.load() == 1 && w.retired_idle(n),
+        "dropped as idle at the next look");
   const int at_drop = entered.load();
   std::this_thread::sleep_for(milliseconds(200));
   CHECK(entered.load() == at_drop, "no further kill session");
@@ -721,8 +766,11 @@ static void retired_idle_only_for_a_ticket_dropped_as_idle() {
   CHECK(!w.retired_idle(n), "false while the ticket is registered, before its deadline");
   CHECK(w.remove(n) && !w.retired_idle(n), "false after remove() of a registered ticket");
   const uint64_t n1 = w.add(50, "u@h", 1);  // its end is never reported
-  CHECK(wait_for([] { return returned.load() == 1; }), "the kill saw the connection idle");
-  CHECK(wait_for([&] { return w.retired_idle(n1); }), "true after the ticket was dropped as idle");
+  CHECK(wait_for([] { return returned.load() >= 1; }), "the kill saw the connection idle");
+  // Asked once the worker has acted on that: asked while the kill is in flight, it is a
+  // statement that starts under the ticket, and the ticket is rightly kept.
+  CHECK(settled(w), "the worker acted on it");
+  CHECK(w.retired_idle(n1), "true after the ticket was dropped as idle");
   CHECK(w.retired_idle(n1), "and still true when asked again");
   std::this_thread::sleep_for(milliseconds(100));
   CHECK(entered.load() == 1, "asking does not bring the ticket back: no further kill session");
@@ -745,8 +793,8 @@ static void retired_idle_only_for_a_ticket_dropped_as_idle() {
   mode = kIdleNow;
   const int before2 = returned.load();
   const uint64_t n4 = w.add(51, "u@h", 1);
-  CHECK(wait_for([&] { return returned.load() == before2 + 1; }), "another is dropped as idle");
-  CHECK(wait_for([&] { return w.retired_idle(n4); }), "retired");
+  CHECK(wait_for([&] { return returned.load() >= before2 + 1; }), "another is dropped as idle");
+  CHECK(settled(w) && w.retired_idle(n4), "retired");
   CHECK(w.pause(), "pause");
   w.stop();
   CHECK(w.retired_idle(n4), "still known with the worker stopped");
@@ -773,12 +821,15 @@ static void statement_started_while_the_connection_was_seen_idle() {
         "the caller asks at its next start: not retired, the statement runs under the ticket");
   mode = kPlain;  // the connection runs that statement now
   latch.release();
-  CHECK(wait_for([] { return returned.load() == 1; }), "the kill returns kIdle");
-  CHECK(idle_registered.load() == 1, "the ticket was registered when it reported idle");
+  // At least once: the retry, 10 ms later, may have returned as well by now.
+  CHECK(wait_for([] { return returned.load() >= 1; }), "the kill returns kIdle");
   CHECK(wait_for([] { return admitted_count.load() == 1; }),
         "the ticket was kept, and the statement is killed at the retry interval");
+  CHECK(idle_reports.load() == 1 && idle_registered.load() == 1,
+        "the ticket was registered when it reported idle, the one time it did");
   CHECK(!w.retired_idle(n), "the ticket is not retired idle");
   CHECK(w.remove(n) && !w.retired_idle(n), "remove");
+  CHECK(settled(w), "the worker is through with that statement's kills");
   // The same without a start in between: the kIdle is acted on.
   mode = kIdleBlocked;
   latch.reset();
@@ -786,8 +837,10 @@ static void statement_started_while_the_connection_was_seen_idle() {
   const uint64_t n2 = w.add(52, "u@h", 1);
   CHECK(wait_for([] { return entered.load() == 1; }), "a second kill is in flight");
   latch.release();
-  CHECK(wait_for([&] { return w.retired_idle(n2); }),
+  // Nothing may ask about the ticket before the worker has acted on that kill.
+  CHECK(settled(w) && w.retired_idle(n2),
         "nothing started meanwhile: the ticket is retired idle");
+  CHECK(entered.load() == 1, "by that one kill session");
   // A start during one kill does not protect the ticket from a later kill's kIdle.
   mode = kIdleBlocked;
   latch.reset();
@@ -797,7 +850,10 @@ static void statement_started_while_the_connection_was_seen_idle() {
   CHECK(!w.retired_idle(n3), "a start during it");
   mode = kIdleNow;  // that statement ends, its end unreported too; the connection idles
   latch.release();
-  CHECK(wait_for([&] { return w.retired_idle(n3); }),
+  // The first kill's kIdle is not acted on and the second one's is: no question in
+  // between, which would be another start, and a third kill session.
+  CHECK(wait_for([] { return returned.load() >= 2; }), "the kill is tried again");
+  CHECK(settled(w) && w.retired_idle(n3),
         "the next look finds it idle and the ticket is retired");
   CHECK(entered.load() == 2 && admitted_count.load() == 0,
         "by the second kill session, with no KILL sent");
