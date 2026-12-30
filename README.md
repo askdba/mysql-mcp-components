@@ -18,7 +18,7 @@ mysql-mcp-server stays the primary product: it is the only option for MySQL 8.0,
 
 Install, settings, security model and tests: **[docs/MCP_COMPONENTS.md](docs/MCP_COMPONENTS.md)**.
 
-**Advisories:** [2026-12: `performance_schema` grants expose other sessions to MCP accounts](docs/advisories/2026-12-performance-schema-grants.md) (1.0.0; fixed by configuration).
+**Advisories:** [2026-12: `performance_schema` grants expose other sessions to MCP accounts](docs/advisories/2026-12-performance-schema-grants.md) (1.0.0; fixed by configuration; also through `sys` views). [2026-12: `SET@@global` and other spellings pass the guard's `SET GLOBAL` and time-limit checks](docs/advisories/2026-12-set-global-and-time-limit.md) (1.0.0; a grant change for the first, the next release for the second).
 
 ## Tests
 
