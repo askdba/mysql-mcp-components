@@ -226,6 +226,10 @@ unsigned long opt_test_kill_delay_ms = 0;
 // start until the KILL has returned, so that the KILL arrives where the server no longer
 // discards it. Set back to 0 while a kill sleeps, the kill stays late and nothing is held.
 unsigned long opt_test_late_kill_ms = 0;
+// Test-only: when not 0, a watchdog ticket has its KILLs slowed down after 2 of them, not
+// 120, to one every this many milliseconds (StatementWatchdog::Timing::max_kills and
+// slow_rekill).
+unsigned long opt_test_slow_rekill_ms = 0;
 // Test-only: the next deinit fails at one step, as when the server refuses it: 1 the
 // library cannot be pinned (reached only with a kill blocked), 2 a system variable, 3
 // the session slot, 4 the status variables. It fires once and resets itself: the
@@ -293,6 +297,7 @@ bool test_mismatch_registered = false;
 bool test_drop_end_registered = false;
 bool test_kill_delay_registered = false;
 bool test_late_kill_registered = false;
+bool test_slow_rekill_registered = false;
 bool test_fail_deinit_registered = false;
 #endif
 bool allowed_registered = false;
@@ -361,6 +366,13 @@ bool unregister_sysvars() {
       failed = true;
     else
       test_late_kill_registered = false;
+  }
+  if (test_slow_rekill_registered) {
+    if (mysql_service_component_sys_variable_unregister->unregister_variable(
+            "mcp", "test_slow_rekill_ms"))
+      failed = true;
+    else
+      test_slow_rekill_registered = false;
   }
   if (test_fail_deinit_registered) {
     if (mysql_service_component_sys_variable_unregister->unregister_variable(
@@ -503,6 +515,13 @@ bool register_sysvars() {
             &delay_arg, &opt_test_late_kill_ms))
       return true;
     test_late_kill_registered = true;
+    if (mysql_service_component_sys_variable_register->register_variable(
+            "mcp", "test_slow_rekill_ms",
+            PLUGIN_VAR_LONG | PLUGIN_VAR_UNSIGNED | PLUGIN_VAR_RQCMDARG,
+            "Test only: watchdog KILLs slow down after 2, to one every this many milliseconds",
+            nullptr, nullptr, &delay_arg, &opt_test_slow_rekill_ms))
+      return true;
+    test_slow_rekill_registered = true;
   }
   {
     INTEGRAL_CHECK_ARG(ulong) fail_arg;
@@ -642,12 +661,17 @@ bool target_is_idle(MYSQL_H h, unsigned long long connection_id) {
   return idle;
 }
 
+#ifdef MCP_GUARD_TEST_HOOKS
+void test_apply_slow_rekill();  // below, with the watchdog
+#endif
+
 // One kill, on the watchdog thread (StatementWatchdog::Hooks::kill).
 KillResult kill_query(const StatementWatchdog::Target &e, StatementWatchdog::KillGate &gate) {
   // F5: RAII-scoped over the whole operation — set before connect, restored after
   // close on every early return, previous value preserved.
   WatchdogInternalScope wscope;
 #ifdef MCP_GUARD_TEST_HOOKS
+  test_apply_slow_rekill();  // what the worker does with this kill's result goes by it
   // A kill that is blocked before it has a session, as on the registry lock.
   if (opt_test_kill_delay_ms != 0)
     std::this_thread::sleep_for(std::chrono::milliseconds(opt_test_kill_delay_ms));
@@ -757,8 +781,12 @@ KillResult kill_query(const StatementWatchdog::Target &e, StatementWatchdog::Kil
                  "refused before it ran; statement left running");
     return KillResult::kPermanent;
   }
-  if (sent || err == 1094 || std::strstr(err_msg.c_str(), "Unknown thread id") != nullptr)
-    return KillResult::kSent;  // ER_NO_SUCH_THREAD: the statement already finished
+  if (sent) return KillResult::kSent;
+  // ER_NO_SUCH_THREAD: the connection is gone, and its statement with it. Nothing is left
+  // to kill or to ask about the ticket (a session's end removes its ticket, so this is
+  // not expected; kept, the ticket would be sent a KILL for good).
+  if (err == 1094 || std::strstr(err_msg.c_str(), "Unknown thread id") != nullptr)
+    return KillResult::kPermanent;
   if (err == 1095 || std::strstr(err_msg.c_str(), "not owner of thread") != nullptr) {
     // "You are not owner of thread" (1095): MySQL checks KILL against the user the
     // target session is running as at that moment. Two cases look the same here:
@@ -770,7 +798,7 @@ KillResult kill_query(const StatementWatchdog::Target &e, StatementWatchdog::Kil
     // inside a definer routine when its one kill arrived (DO f(), f(), ..., SLEEP(n)).
     // So the ticket is kept and the kill tried again at the re-kill interval, not the
     // 1 s retry, with one log line per statement. For a proxy session that means a
-    // kill session every 5 s for as long as the statement runs.
+    // kill session every 5 s for as long as the statement runs (one a minute after 120).
     if (!e.denied_logged)
       log_watchdog(e.connection_id,
                    std::string("KILL QUERY denied (error 1095): the target session is not "
@@ -782,13 +810,13 @@ KillResult kill_query(const StatementWatchdog::Target &e, StatementWatchdog::Kil
   return KillResult::kRetry;
 }
 
-// A ticket given up after StatementWatchdog::Timing::max_kills KILLs (Hooks::dropped).
-void watchdog_gave_up(const StatementWatchdog::Target &e) {
+// A ticket that has had StatementWatchdog::Timing::max_kills KILLs (Hooks::slowed).
+void watchdog_slowed(const StatementWatchdog::Target &e) {
+  const StatementWatchdog::Timing timing;
   log_watchdog(e.connection_id,
-               "the statement is still registered after " +
-                   std::to_string(StatementWatchdog::Timing().max_kills) +
-                   " KILL QUERY statements; no more are sent for it, and it is left to "
-                   "the server's own limits");
+               "the statement is still registered after " + std::to_string(timing.max_kills) +
+                   " KILL QUERY statements; from now on one is sent every " +
+                   std::to_string(timing.slow_rekill.count() / 1000) + " s");
 }
 
 void watchdog_thread_init() { mysql_service_mysql_command_thread->init(); }
@@ -799,11 +827,23 @@ StatementWatchdog::Hooks watchdog_hooks() {
   hooks.thread_init = watchdog_thread_init;
   hooks.thread_end = watchdog_thread_end;
   hooks.kill = kill_query;
-  hooks.dropped = watchdog_gave_up;
+  hooks.slowed = watchdog_slowed;
   return hooks;
 }
 
 StatementWatchdog statement_watchdog(watchdog_hooks());
+
+#ifdef MCP_GUARD_TEST_HOOKS
+void test_apply_slow_rekill() {
+  const unsigned long ms = opt_test_slow_rekill_ms;
+  StatementWatchdog::Timing timing;
+  if (ms != 0) {
+    timing.max_kills = 2;
+    timing.slow_rekill = std::chrono::milliseconds(ms);
+  }
+  statement_watchdog.test_set_slowdown(timing.max_kills, timing.slow_rekill);
+}
+#endif
 
 // ----- MCP session marker (per THD) ---------------------------------------------------
 
@@ -818,7 +858,7 @@ struct SessionState {
   std::string call_tool, call_req;  // its tool and request id
   bool in_call_statement = false;   // a labeled top-level statement is running
   // Statement watchdog registration, or 0. The watchdog can have dropped it meanwhile
-  // (StatementWatchdog: idle connection, give-up, identity mismatch); the number stays
+  // (StatementWatchdog: idle connection, identity mismatch); the number stays
   // here until the statement's end or the heal at the next top-level start, which asks
   // the watchdog whether it was dropped as idle.
   uint64_t watch_ticket = 0;
@@ -1612,9 +1652,9 @@ bool Event_tracking_query_implementation::callback(const mysql_event_tracking_qu
     // then waited past the deadline), and the statement taken for the prepared one then
     // ran under a ticket that was gone, and registered none: DO SLEEP(n) ran its full
     // time. A connection seen idle has nothing open, EXECUTE included, so this start
-    // is a new client statement. (A ticket the watchdog gave up after its 120 KILLs, or
-    // dropped for an identity mismatch, is not this case: that statement may still be
-    // running, and what it runs stays without a deadline with it.)
+    // is a new client statement. (A ticket the watchdog dropped for an identity mismatch
+    // is not this case: that statement may still be running, and what it runs stays
+    // without a deadline with it.)
     if (state->watch_ticket != 0 && statement_watchdog.retired_idle(state->watch_ticket)) {
       unwatch(state, data->connection_id);  // nothing to wait for: it only forgets
       state->nesting = 0;

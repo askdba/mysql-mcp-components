@@ -43,6 +43,7 @@ cleanup() {
 	sql "SET GLOBAL mcp.test_drop_statement_end = OFF" >/dev/null 2>&1
 	sql "SET GLOBAL mcp.test_kill_delay_ms = 0" >/dev/null 2>&1
 	sql "SET GLOBAL mcp.test_late_kill_ms = 0" >/dev/null 2>&1
+	sql "SET GLOBAL mcp.test_slow_rekill_ms = 0" >/dev/null 2>&1
 	sql "SET GLOBAL mcp.test_fail_deinit = 0" >/dev/null 2>&1
 	if [ -n "${ASAN_LOG_DIR:-}" ]; then
 		mkdir -p "$ASAN_LOG_DIR"
@@ -980,6 +981,47 @@ sqllocal "SET GLOBAL lc_messages = 'en_US'"
 if [ "$took" -ge 2 ] && [ "$took" -le 6 ]; then ok "proxy-authenticated session: DO SLEEP(3) runs to completion (${took}s)"; else bad "proxy-authenticated session: DO SLEEP(3) runs to completion" "took ${took}s"; fi
 expect "proxy-authenticated session: 1095 logged exactly once, no retry loop" "$wlog_after" "^$((wlog_before + 1))$"
 expect "the watchdog log line names error 1095 and the reason" "$(docker logs "$CNAME" 2>&1 | grep 'mcp_guard: watchdog' | tail -1)" "1095"
+# --- ... and a proxy session that idles after a lost statement end is not probed every 5 s for good
+# The kill session cannot see a proxy-authenticated connection in its process list, so it
+# cannot tell that the connection runs nothing, and its KILL is refused (1095) each time:
+# a kill session every 5 s for as long as the connection stayed open and idle. Refused
+# KILLs now count towards the slow-down like the others (120 of them, then one a minute;
+# with mcp.test_slow_rekill_ms, guard test builds only, 2 of them, then one every that
+# many milliseconds). Here: refused at 1 s and 6 s, then not before 26 s (it was 11 s).
+if has_test_hook test_slow_rekill_ms && has_test_hook test_drop_statement_end; then
+	kills() { sql "SHOW GLOBAL STATUS LIKE 'mcp.watchdog_kills'" | cut -f2; }
+	px_dir=$(mktemp -d)
+	mkfifo "$px_dir/in"
+	docker exec -i "$CNAME" mysql --default-character-set=utf8mb4 -h127.0.0.1 -usproxy -psproxypass1 -N --batch --force --unbuffered <"$px_dir/in" >"$px_dir/out" 2>&1 &
+	px=$!
+	exec 4>"$px_dir/in"
+	sql "SET GLOBAL mcp.test_slow_rekill_ms = 20000; SET GLOBAL mcp.test_drop_statement_end = ON" >/dev/null
+	kills_before=$(kills)
+	printf "SELECT 'orphaned';\n" >&4
+	for _ in $(seq 1 50); do grep -q '^orphaned$' "$px_dir/out" && break; sleep 0.2; done
+	sql "SET GLOBAL mcp.test_drop_statement_end = OFF" >/dev/null
+	sleep 14
+	kills_idle=$(kills)
+	if grep -q '^orphaned$' "$px_dir/out" && [ -n "$kills_before" ] && [ "$kills_idle" = "$((kills_before + 2))" ]; then
+		ok "lost statement end, idle proxy session: 2 refused KILLs in 14 s, the third is not due at 11 s"
+	else
+		bad "lost statement end, idle proxy session: 2 refused KILLs in 14 s, the third is not due at 11 s" "mcp.watchdog_kills $kills_before -> $kills_idle"
+	fi
+	start=$(date +%s)
+	printf "DO SLEEP(2);\nSELECT 'end';\n" >&4
+	exec 4>&-
+	wait "$px"
+	took=$(($(date +%s) - start))
+	if [ "$took" -ge 2 ] && [ "$took" -le 5 ] && grep -q '^end$' "$px_dir/out" && ! grep -q '^ERROR' "$px_dir/out"; then
+		ok "lost statement end, idle proxy session: its next statements run (${took}s)"
+	else
+		bad "lost statement end, idle proxy session: its next statements run" "took ${took}s, out: $(tr '\n' ' ' <"$px_dir/out" | head -c 200)"
+	fi
+	sql "SET GLOBAL mcp.test_slow_rekill_ms = 0" >/dev/null
+	rm -rf "$px_dir"
+else
+	skip "lost statement end, idle proxy session (2 checks)" "guard built without MCP_GUARD_TEST_HOOKS: mcp.test_slow_rekill_ms does not exist"
+fi
 sqllocal "SET GLOBAL check_proxy_users = OFF; SET GLOBAL sha256_password_proxy_users = OFF; DROP USER sproxy@'%'; DROP USER mcpacc@'%'" >/dev/null
 # --- a KILL denied because the statement is inside a DEFINER routine is retried ----------------
 # While a session runs a SQL SECURITY DEFINER routine it runs as the definer, and the
@@ -993,6 +1035,38 @@ mcp "DO d1.f_nap(), d1.f_nap(), d1.f_nap(), d1.f_nap(), d1.f_nap(), d1.f_nap(), 
 took=$(($(date +%s) - start))
 if [ "$took" -le 15 ]; then ok "a statement inside a DEFINER routine at its first kill is still stopped (${took}s)"; else bad "a statement inside a DEFINER routine at its first kill is still stopped" "took ${took}s"; fi
 sqllocal "DROP FUNCTION d1.f_nap" >/dev/null
+# --- a statement that takes one KILL after another stays watched (test-only hook) --------------
+# A bare SLEEP() ends quietly when it is killed, and a stored procedure then goes on with its
+# next statement: such a procedure takes one KILL per statement. The watchdog gave a
+# statement up after 120 KILLs (ten minutes), with one log line, and what was left of the
+# procedure ran unwatched. It now keeps the statement and sends one KILL a minute from then
+# on. With mcp.test_slow_rekill_ms (guard test builds only) that is after 2 KILLs, and one
+# every that many milliseconds: four DO SLEEP(8) are killed at 1 s, 6 s, 8 s and 10 s. Given
+# up after the second, the last two ran their 8 s each (22 s).
+if has_test_hook test_slow_rekill_ms; then
+	kills() { sql "SHOW GLOBAL STATUS LIKE 'mcp.watchdog_kills'" | cut -f2; }
+	out=$(printf 'DELIMITER $$\nCREATE PROCEDURE mysql_mcp.zz_guard_test_naps() SQL SECURITY INVOKER BEGIN DO SLEEP(8); DO SLEEP(8); DO SLEEP(8); DO SLEEP(8); SET @zz_naps = 4; END$$\n' |
+		docker exec -i "$CNAME" mysql -h127.0.0.1 -uroot -ptestpass 2>&1 | grep -v "Using a password")
+	expect "slowed kills fixture" "$out" "^$"
+	sql "SET GLOBAL mcp.test_slow_rekill_ms = 2000" >/dev/null
+	slowed_before=$(docker logs "$CNAME" 2>&1 | grep -c 'mcp_guard: watchdog.*from now on one is sent every')
+	kills_before=$(kills)
+	start=$(date +%s)
+	naps_out=$(mcp "CALL mysql_mcp.zz_guard_test_naps(); SELECT CONCAT('naps=', @zz_naps)")
+	took=$(($(date +%s) - start))
+	kills_after=$(kills)
+	# No error: every KILL ended one DO SLEEP() and the procedure reached its end.
+	if [ "$took" -ge 9 ] && [ "$took" -le 13 ] && [ "$naps_out" = "naps=4" ] && [ -n "$kills_before" ] && [ "$kills_after" = "$((kills_before + 4))" ]; then
+		ok "a procedure that takes a KILL per statement is still watched after the slow-down (4 KILLs, ${took}s)"
+	else
+		bad "a procedure that takes a KILL per statement is still watched after the slow-down" "took ${took}s, out='$naps_out', mcp.watchdog_kills $kills_before -> $kills_after"
+	fi
+	slowed_after=$(docker logs "$CNAME" 2>&1 | grep -c 'mcp_guard: watchdog.*from now on one is sent every')
+	expect "the slow-down is logged once for the statement" "$((slowed_after - slowed_before))" "^1$"
+	sql "SET GLOBAL mcp.test_slow_rekill_ms = 0; DROP PROCEDURE mysql_mcp.zz_guard_test_naps" >/dev/null
+else
+	skip "slowed kills (3 checks)" "guard built without MCP_GUARD_TEST_HOOKS: mcp.test_slow_rekill_ms does not exist"
+fi
 # --- kill-identity mismatch negative test (first-round item 7; test-only hook) ----------------
 # Guard test builds define MCP_GUARD_TEST_HOOKS=1 and register global bool
 # mcp.test_kill_identity_mismatch (default OFF; published release builds omit both).
