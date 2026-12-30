@@ -1296,6 +1296,67 @@ docker exec -i "$CNAME" mysql -h127.0.0.1 -uapp -papppass1 --comments -e "/* mcp
 expect "unlabeled statements and other accounts add no rows" "$(sql "SELECT COUNT(*) FROM performance_schema.mcp_tool_calls")" "^4$"
 expect "rows read in order and by a self-join" "$(sql "SELECT GROUP_CONCAT(REQUEST_ID ORDER BY REQUEST_ID DESC), (SELECT COUNT(*) FROM performance_schema.mcp_tool_calls a JOIN performance_schema.mcp_tool_calls b USING (REQUEST_ID)) FROM performance_schema.mcp_tool_calls")" "^t-4,t-3,t-2,t-1	4$"
 expect "mcp_tool_calls is read-only" "$(sql "DELETE FROM performance_schema.mcp_tool_calls")" "ERROR"
+# A tool call's statement is the labeled OUTERMOST statement. An EXECUTE (the labeled statement
+# itself, or one inside the procedure it CALLs, which is every tool-pack procedure) runs its
+# prepared statement as a second top-level statement inside itself. That one used to be
+# tracked as a statement of its own: its text has no label, so the labeled statement was
+# forgotten and its end recorded nothing (no time, no error, no refusal), and prepared text
+# with a label of its own was counted as one more statement or opened another call.
+# callx REQ: TOOL, STATEMENTS, ERRORS, DENIED, and whether at least 0.3 s were measured.
+callx() { sql "SELECT CONCAT_WS(',', TOOL, STATEMENTS, ERRORS, DENIED, LATENCY_US >= 300000 AND LAST_SEEN >= FIRST_SEEN + INTERVAL 300000 MICROSECOND) FROM performance_schema.mcp_tool_calls WHERE REQUEST_ID = '$1'"; }
+tc_slow="SELECT SLEEP(0.3)"
+mcpc "PREPARE tc FROM '$tc_slow'; /* mcp:tool=tc req=x-1 */ EXECUTE tc" >/dev/null
+expect "a labeled EXECUTE: its time is recorded at its end" "$(callx x-1)" "^tc,1,0,0,1$"
+mcpc "PREPARE tc FROM '/* mcp:tool=inner req=x-2i */ $tc_slow'; /* mcp:tool=tc req=x-2 */ EXECUTE tc; PREPARE tc FROM '/* mcp:tool=inner req=x-3 */ $tc_slow'; /* mcp:tool=tc req=x-3 */ EXECUTE tc" >/dev/null
+expect "a labeled EXECUTE: a label in the prepared text is not another call" "$(callx x-2)/$(callx x-2i)" "^tc,1,0,0,1/$"
+expect "a labeled EXECUTE: a label in the prepared text is not another statement" "$(callx x-3)" "^tc,1,0,0,1$"
+mcpc "PREPARE tc FROM 'SELECT COUNT(*) FROM d1.t WHERE i = (SELECT 1 UNION SELECT 2)'; /* mcp:tool=tc req=x-4 */ EXECUTE tc" >/dev/null
+expect "a labeled EXECUTE whose prepared statement fails counts an error" "$(callx x-4)" "^tc,1,1,0,0$"
+mcpc "PREPARE tc FROM 'INSERT INTO d1.t VALUES (7)'; /* mcp:tool=tc req=x-5 */ EXECUTE tc" >/dev/null
+expect "a labeled EXECUTE whose prepared statement is refused counts it, once" "$(callx x-5)" "^tc,1,1,1,0$"
+mcpc "/* mcp:tool=list_tables req=x-6 */ CALL mysql_mcp.list_tables('d1')" >/dev/null
+expect "a labeled tool-pack CALL: its time is recorded at its end" "$(sql "SELECT CONCAT_WS(',', TOOL, STATEMENTS, ERRORS, DENIED, LATENCY_US > 0 AND LAST_SEEN > FIRST_SEEN) FROM performance_schema.mcp_tool_calls WHERE REQUEST_ID = 'x-6'")" "^list_tables,1,0,0,1$"
+# Procedures with dynamic SQL, as the tool pack's are. SQL SECURITY INVOKER: see the nested
+# EXECUTE fixture above. zz_guard_test_tc(s, labeled): two EXECUTEs of s seconds each, the
+# prepared text labeled or not; zz_guard_test_tcw: an EXECUTE that is refused, and handled.
+out=$(printf 'DELIMITER $$\nCREATE PROCEDURE mysql_mcp.zz_guard_test_tc(IN s DOUBLE, IN labeled INT) SQL SECURITY INVOKER BEGIN SET @zz_q = CONCAT(IF(labeled, \047/* mcp:tool=inner req=x-8i */ \047, \047\047), \047SELECT COUNT(*) INTO @zz_n FROM (SELECT 1) AS zz_one WHERE SLEEP(\047, s, \047) = 0\047); PREPARE zz_s FROM @zz_q; EXECUTE zz_s; EXECUTE zz_s; DEALLOCATE PREPARE zz_s; END$$\nCREATE PROCEDURE mysql_mcp.zz_guard_test_tcw() SQL SECURITY INVOKER BEGIN DECLARE CONTINUE HANDLER FOR SQLEXCEPTION SET @zz_h = 1; PREPARE zz_s FROM \047INSERT INTO d1.t VALUES (7)\047; EXECUTE zz_s; DEALLOCATE PREPARE zz_s; END$$\n' |
+	docker exec -i "$CNAME" mysql -h127.0.0.1 -uroot -ptestpass 2>&1 | grep -v "Using a password")
+expect "tool-call CALL fixtures" "$out" "^$"
+mcpc "/* mcp:tool=tc req=x-7 */ CALL mysql_mcp.zz_guard_test_tc(0.15, 0); /* mcp:tool=tc req=x-7 */ SELECT 1" >/dev/null
+expect "a labeled CALL with EXECUTEs inside: one statement, its whole time" "$(callx x-7)" "^tc,2,0,0,1$"
+mcpc "/* mcp:tool=tc req=x-8 */ CALL mysql_mcp.zz_guard_test_tc(0.15, 1)" >/dev/null
+expect "a labeled CALL: labeled prepared text inside is not another call" "$(callx x-8)/$(callx x-8i)" "^tc,1,0,0,1/$"
+mcpc "/* mcp:tool=tc req=x-9 */ CALL mysql_mcp.zz_guard_test_tcw()" >/dev/null
+expect "a labeled CALL that handles a refused EXECUTE: denied, and the CALL's own status" "$(callx x-9)" "^tc,1,0,1,0$"
+# Stopped by the watchdog at the 1 s floor: the CALL's end is the error (1317 or 3024).
+sql "SET GLOBAL mcp.max_execution_time_ms = 1000" >/dev/null
+mcpc "/* mcp:tool=tc req=x-10 */ CALL mysql_mcp.zz_guard_test_tc(3, 0)" >/dev/null
+sql "SET GLOBAL mcp.max_execution_time_ms = 0" >/dev/null
+expect "a labeled CALL stopped at the time floor: an error, and the time it ran" "$(callx x-10),$(sql "SELECT LATENCY_US < 2500000 FROM performance_schema.mcp_tool_calls WHERE REQUEST_ID = 'x-10'")" "^tc,1,1,0,1,1$"
+sql "DROP PROCEDURE mysql_mcp.zz_guard_test_tc; DROP PROCEDURE mysql_mcp.zz_guard_test_tcw" >/dev/null
+# The prepared statement the server runs twice (ER_NEED_REPREPARE, as in the reprepare case
+# above): two top-level starts inside the one labeled EXECUTE. ONE connection.
+sql "CREATE TABLE d1.rp (i INT)" >/dev/null
+tc_dir=$(mktemp -d)
+mkfifo "$tc_dir/in"
+docker exec -i "$CNAME" mysql --default-character-set=utf8mb4 -h127.0.0.1 -umcp -p${MCP_PASS} -N --batch --force --unbuffered --comments <"$tc_dir/in" >"$tc_dir/out" 2>&1 &
+tc=$!
+exec 4>"$tc_dir/in"
+printf "PREPARE zz_rp FROM 'SELECT COUNT(*) INTO @zz_m FROM d1.rp WHERE SLEEP(0.3) = 0 OR i IS NULL';\nEXECUTE zz_rp;\nSELECT 'prepared';\n" >&4
+for _ in $(seq 1 50); do grep -q '^prepared$' "$tc_dir/out" && break; sleep 0.2; done
+tc_before=$(sql "SHOW GLOBAL STATUS LIKE 'Com_stmt_reprepare'" | cut -f2)
+sql "ALTER TABLE d1.rp ADD COLUMN j INT; INSERT INTO d1.rp VALUES (1, 1)" >/dev/null
+printf "/* mcp:tool=tc req=x-11 */ EXECUTE zz_rp;\nSELECT 'end';\n" >&4
+exec 4>&-
+wait "$tc"
+tc_after=$(sql "SHOW GLOBAL STATUS LIKE 'Com_stmt_reprepare'" | cut -f2)
+if [ "$tc_after" -gt "$tc_before" ] 2>/dev/null && grep -q '^end$' "$tc_dir/out"; then
+	expect "a labeled EXECUTE the server runs twice (reprepare): one statement, its time" "$(callx x-11)" "^tc,1,0,0,1$"
+else
+	bad "a labeled EXECUTE the server runs twice (reprepare): one statement, its time" "Com_stmt_reprepare $tc_before -> $tc_after, out: $(tr '\n' ' ' <"$tc_dir/out" | head -c 200)"
+fi
+rm -rf "$tc_dir"
+sql "DROP TABLE d1.rp" >/dev/null
 
 status=$(sql "SHOW GLOBAL STATUS LIKE 'mcp.%'")
 expect "status: statements_denied counted" "$status" "mcp.statements_denied	[1-9]"
