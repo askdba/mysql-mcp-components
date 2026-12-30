@@ -1569,6 +1569,9 @@ bool Event_tracking_query_implementation::callback(const mysql_event_tracking_qu
     if (state->nesting == 0) {
       unwatch(state, data->connection_id);
       state->execute_pending = false;
+      // performance_schema.mcp_tool_calls: likewise, only the outermost statement's end
+      // ends the labeled statement, with that statement's status (see the start below).
+      track_statement_end(state, data->status);
     } else if (execution_is_run_again(data->status)) {
       // The prepared statement of an EXECUTE that is still open ended with an error
       // after which the server runs it again: another top-level start follows inside
@@ -1578,7 +1581,6 @@ bool Event_tracking_query_implementation::callback(const mysql_event_tracking_qu
       // is: a lost end still heals at the session's next statement but one.
       state->execute_pending = true;
     }
-    track_statement_end(state, data->status);  // performance_schema.mcp_tool_calls
     return false;
   }
   const char *cmd = data->sql_command ? data->sql_command : "";
@@ -1669,14 +1671,26 @@ bool Event_tracking_query_implementation::callback(const mysql_event_tracking_qu
     state->execute_pending = false;
     ++state->nesting;
     apply_time_limit(thd, state, time_floor);  // picks up a changed mcp.max_execution_time_ms
-    track_statement_start(state, data->connection_id, query, len);
+    // performance_schema.mcp_tool_calls: a tool call's statement is the labeled OUTERMOST
+    // statement. The prepared statement an EXECUTE runs inside it (the EXECUTE being that
+    // statement, or one in the procedure it CALLs: every tool-pack procedure) belongs to
+    // it whatever its text is. Tracked as a statement of its own, its unlabeled text
+    // cleared in_call_statement, and the outer statement's end then recorded nothing: no
+    // time, no error and no refusal for a labeled EXECUTE or tool-pack CALL; labeled
+    // prepared text was counted as one more statement, or as another call.
+    // (In the left-over case above the statement taken for the prepared one is not
+    // recorded; the one after it is.)
+    if (state->nesting == 1) track_statement_start(state, data->connection_id, query, len);
   }
   const std::string_view text(query, len);
   // A statement refused at its start raises no STATUS_END event: end it here.
   const auto refuse = [&](const char *option, const char *reason = nullptr) {
     const bool r = deny(option, statements_denied, data->connection_id, text, state, reason);
     if (top_level_event) {
-      track_statement_end(state, 1);
+      // The outermost statement only, as at STATUS_END: a refused prepared statement
+      // fails its EXECUTE, whose own end follows (or that of the CALL it is in, with the
+      // CALL's status).
+      if (state->nesting <= 1) track_statement_end(state, 1);
       if (state->nesting > 0) --state->nesting;  // no STATUS_END follows a refusal
     }
     return r;
