@@ -1628,6 +1628,57 @@ print(*out)
 \"" 2>&1 | tail -1)
 expect "re-attached: a connection that became an MCP account's while the guard was detached is restricted" "$fu_pool" "^1 3540 ok re-attached 1290:mcp.read_only$"
 sql "DELETE FROM d1.t WHERE i = 8" >/dev/null
+# Whose privileges classify a session. Inside a SQL SECURITY DEFINER routine the server
+# shows a component the definer's privileges, not the session's, and a re-attach comes
+# at any moment: classified from what is in effect at the next thing the guard saw, an
+# MCP session inside a routine of root's became "not MCP" for good, and root's session
+# inside a routine of an MCP account's was refused its statements. R (an MCP session
+# from before the detach), N (one that connects while the guard is detached) and A
+# (root's) are each inside such a routine, between two of its statements, when the
+# re-attach comes. S, an MCP session too, idles through it, with a statement it
+# prepared after running under latin1: its character-set history is part of what the
+# guard keeps of an MCP session, so the non-ASCII parameter is still refused.
+# A scheduled event has no connection and no command: its thread is classified at its
+# first statement, by the definer it runs as.
+sql "GRANT EVENT ON d1.* TO mcp@'%'; CREATE DEFINER=mcp@'%' EVENT d1.fd_ev ON SCHEDULE EVERY 1 SECOND DO INSERT INTO d1.t VALUES (4)" >/dev/null
+for _ in $(seq 1 24); do [ "$(fu_logged 'Event Scheduler: \[mcp@%\]\[d1.fd_ev\].*mcp.read_only')" -gt 0 ] && break; sleep 0.25; done
+expect "a scheduled event whose definer is an MCP account is restricted" "$(sql "DROP EVENT d1.fd_ev; REVOKE EVENT ON d1.* FROM mcp@'%'; SELECT COUNT(*) FROM d1.t WHERE i = 4")$(fu_logged 'Event Scheduler: \[mcp@%\]\[d1.fd_ev\].*mcp.read_only' | sed 's/^[1-9][0-9]*$/ logged/')" "^0 logged$"
+printf 'DELIMITER $$\nCREATE DEFINER=root@`%%` PROCEDURE mysql_mcp.zz_guard_test_def() SQL SECURITY DEFINER BEGIN SELECT COUNT(*) INTO @zz_n FROM d1.t; DO SLEEP(3); SELECT COUNT(*) INTO @zz_n FROM d1.t; END$$\nCREATE DEFINER=mcp@`%%` PROCEDURE mysql_mcp.zz_guard_test_mdef() SQL SECURITY DEFINER BEGIN SELECT COUNT(*) INTO @zz_n FROM d1.t; DO SLEEP(3); INSERT INTO d1.t VALUES (3); END$$\n' |
+	docker exec -i "$CNAME" mysql -h127.0.0.1 -uroot -ptestpass >/dev/null 2>&1
+fd_dir=$(mktemp -d)
+# fd_session NAME USER PASSWORD: a session that runs what is written to $fd_dir/NAME.in.
+fd_session() {
+	mkfifo "$fd_dir/$1.in"
+	docker exec -i "$CNAME" mysql --default-character-set=utf8mb4 --unbuffered --force -h127.0.0.1 -u"$2" -p"$3" -N <"$fd_dir/$1.in" >"$fd_dir/$1.out" 2>&1 &
+}
+fd_wait() { for _ in $(seq 1 60); do grep -q "$2" "$fd_dir/$1.out" 2>/dev/null && return 0; sleep 0.25; done; return 1; }
+fd_out() { grep -v 'Using a password' "$fd_dir/$1.out" | tr '\n' ' '; }
+fd_session r mcp "$MCP_PASS"; fd_pids=$!; exec 5>"$fd_dir/r.in"
+fd_session s mcp "$MCP_PASS"; fd_pids="$fd_pids $!"; exec 6>"$fd_dir/s.in"
+fd_session a root testpass; fd_pids="$fd_pids $!"; exec 7>"$fd_dir/a.in"
+printf "SELECT 'r ready';\n" >&5
+printf "SET NAMES latin1; SET NAMES utf8mb4; SET @v = '%s'; PREPARE s FROM 'SELECT CHAR_LENGTH(?)'; SELECT 's ready';\n" "$u_e" >&6
+printf "SELECT 'a ready';\n" >&7
+fd_wait r 'r ready'; fd_wait s 's ready'; fd_wait a 'a ready'
+fd_un=$(sql "UNINSTALL COMPONENT 'file://component_mcp_guard'" | cut -c1-10)   # 3540: detached
+fd_session n mcp "$MCP_PASS"; fd_pids="$fd_pids $!"; exec 8>"$fd_dir/n.in"
+printf "CALL mysql_mcp.zz_guard_test_def(); INSERT INTO d1.t VALUES (8); SELECT 'r done';\n" >&5
+printf "CALL mysql_mcp.zz_guard_test_def(); INSERT INTO d1.t VALUES (8); SELECT 'n done';\n" >&8
+printf "CALL mysql_mcp.zz_guard_test_mdef(); INSERT INTO d1.t VALUES (9); SELECT 'a done';\n" >&7
+fd_asleep() { sql "SELECT COUNT(*) FROM performance_schema.processlist WHERE STATE = 'User sleep'"; }
+for _ in $(seq 1 40); do [ "$(fd_asleep)" = 3 ] && break; sleep 0.1; done
+expect "detached, and re-attached while three sessions are inside SQL SECURITY DEFINER routines" "$fd_un|$(fd_asleep)|$(fu_reattach)" "^ERROR 3540\|3\|re-attached$"
+printf "EXECUTE s USING @v; SELECT 's done';\n" >&6
+exec 5>&- 6>&- 7>&- 8>&-
+# shellcheck disable=SC2086
+wait $fd_pids
+fd_refused='ERROR 1290 [^E]*mcp\.read_only[^E]*'
+expect "re-attached: an MCP session that was inside a routine of a definer that is not MCP is still restricted" "$(fd_out r)" "^r ready ${fd_refused}r done $"
+expect "re-attached: an MCP session that connected while detached and was inside such a routine is restricted at its next statement" "$(fd_out n)" "^${fd_refused}n done $"
+expect "re-attached: an administrator's session that was inside a routine whose definer is an MCP account is not restricted" "$(fd_out a)|$(sql "SELECT GROUP_CONCAT(i ORDER BY i) FROM d1.t WHERE i IN (3, 8, 9)")" "^a ready a done \|3,9$"
+expect "re-attached: an MCP session keeps its character-set history, and what it prepared before is still refused non-ASCII text" "$(fd_out s)" "^s ready ${fd_refused}s done $"
+rm -rf "$fd_dir"
+sql "DELETE FROM d1.t WHERE i IN (3, 8, 9); DROP PROCEDURE mysql_mcp.zz_guard_test_def; DROP PROCEDURE mysql_mcp.zz_guard_test_mdef" >/dev/null
 # The other steps of the deinit fail only when the server refuses an unregistration,
 # which it does not do on request: mcp.test_fail_deinit (guard test builds only) makes
 # the next deinit fail at one step, as if it had. 2: a system variable; 3: the session

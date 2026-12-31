@@ -14,7 +14,8 @@
 //
 // MCP session: a connection whose account holds the MCP_USER dynamic privilege (and not
 // MCP_ADMIN, so GRANT ALL to an administrator does not put it under the guard). It is
-// decided at connect and change-user time and kept in a per-THD slot. Every statement
+// decided at connect and change-user time (for a session the guard saw neither of: see
+// session_epoch) and kept in a per-THD slot. Every statement
 // and table access of an MCP session is checked against the mcp.* policy:
 //
 //   mcp.enabled              OFF: refuse MCP connections and statements (kill switch).
@@ -63,9 +64,13 @@
 // COM_RESET_CONNECTION that clears it is caught at the next statement of the MCP session; the
 // guard then needs no command events, which every client's commands would otherwise pay for
 // (about 1% of a point select's instructions). 8.4 lacks the reader and keeps them.
+// Where the guard has command events it also classifies with them: the start of a client
+// command is the one point at which a session is known to run under its own (login)
+// security context, whatever the guard has seen of it before (see session_epoch).
 #if MYSQL_VERSION_ID >= 90000
 #define MCP_GUARD_READS_SESSION_VARIABLES 1
 #else
+#define MCP_GUARD_COMMAND_EVENTS 1
 #include <mysql/components/util/event_tracking/event_tracking_command_consumer_helper.h>
 #endif
 #include <mysql/components/util/event_tracking/event_tracking_connection_consumer_helper.h>
@@ -884,7 +889,7 @@ void test_apply_slow_rekill() {
 constexpr unsigned long kTimeLimitNotApplied = ~0UL;
 
 struct SessionState {
-  uintptr_t epoch = 0;  // session_epoch when the session was classified
+  uintptr_t epoch = 0;  // session_epoch when the session was last classified
   unsigned long applied_time_limit = kTimeLimitNotApplied;  // last mcp.max_execution_time_ms set
   std::string account;              // priv_user@priv_host
   unsigned long long call_seq = 0;  // performance_schema.mcp_tool_calls row of the current call
@@ -927,15 +932,40 @@ mysql_thd_store_slot session_slot = nullptr;
 // The slot holds an MCP session's state, a marker for a session classified as not MCP, or
 // null for a session not classified yet. Sessions opened without connection events (the
 // "local" sessions of the command services, which components such as component_mcp open
-// with an impersonated account) are classified at their first statement.
+// with an impersonated account) are classified at their first command or statement, as
+// below.
 //
 // A classification is good for one epoch. A re-attach (mcp_guard_reattach, below) starts
 // a new one: while the guard was detached it saw no connection event, so a session may
-// have changed its account (COM_CHANGE_USER) under a state or a marker that no longer
-// fits it. A state or marker of an earlier epoch therefore counts as no classification,
-// and the session is classified again, from its grants, at the first statement the guard
-// sees of it (classify()), which is what a session connected before INSTALL COMPONENT
-// gets. The marker is the epoch in an odd value, which no SessionState address is.
+// have connected, or changed its account (COM_CHANGE_USER) under a state or a marker that
+// no longer fits it. The marker is the epoch in an odd value, which no SessionState
+// address is.
+//
+// What a session is, is read from the grants of the security context in effect
+// (mysql_thd_security_context: THD::security_context()), and that is the session's own
+// only outside SQL SECURITY DEFINER routines: inside one it is the definer's, and no
+// service gives a component the login context or says that a routine is running. A
+// definer's grants must not decide (an MCP session inside a routine of root's would be
+// marked "not MCP" and run unguarded from then on), so a session is classified only
+// where its own context is in effect:
+//  - at a connection event (connect, change-user);
+//  - at the start of a client command (dispatch_command raises the event before it runs
+//    anything), where the guard has command events (MCP_GUARD_COMMAND_EVENTS, 8.4);
+//  - without command events (9.0+): at a top-level statement start. That is the client's
+//    statement, or the prepared statement an EXECUTE runs, and the second can be inside
+//    a definer procedure (the server raises nothing a component could tell them apart
+//    by). So there an MCP session's state, once it exists, is never given up at a
+//    statement, only at a connection event; what is left open is in the docs (Limits);
+//  - at any statement or table access of a thread that serves no client command
+//    (serves_no_client_command), which is all the guard ever sees of it.
+// Until then:
+//  - a session with an MCP state of an earlier epoch is an MCP session and is checked as
+//    one, with the state it has (classify()). With command events it is classified
+//    again at its next command; without them the state stays until the session's next
+//    connection event;
+//  - a session with a marker of an earlier epoch, or with nothing (connected before
+//    INSTALL COMPONENT or while the guard was detached), is not checked: what it is
+//    running began while nothing guarded it.
 std::atomic<uintptr_t> session_epoch{0};
 
 void *not_mcp_marker(uintptr_t epoch) { return reinterpret_cast<void *>((epoch << 1) | 1); }
@@ -1440,37 +1470,90 @@ void apply_time_limit(MYSQL_THD thd, SessionState *state,
 #endif
 }
 
-// The MCP session state of thd, classifying a session that has not been classified yet
-// (no connection event: a command-service "local" session, possibly impersonating an
-// account) from its grants. failed is set if an MCP session could not be marked; the
-// caller then refuses the statement, so it is never run unguarded.
-SessionState *classify(MYSQL_THD thd, bool *failed) {
+// True for a thread that serves no client command: the "command" THD attribute, which
+// dispatch_command() sets to the client's command before it runs anything, still is
+// "Connect" (COM_CONNECT, what a THD is created with) or is "Daemon". That is a thread
+// of the server's own, such as the one a scheduled event runs on (event_scheduler.cc,
+// Event_worker_thread::run), under the event definer's security context for as long as it
+// lives, with no connection or command event: its statements are the only place to
+// classify it.
+bool serves_no_client_command(MYSQL_THD thd) {
+  mysql_cstring_with_length value{nullptr, 0};
+  if (mysql_service_mysql_thd_attributes->get(thd, "command", &value) || value.str == nullptr)
+    return false;
+  const std::string_view command(value.str, value.length);
+  return command == "Connect" || command == "Daemon";
+}
+
+// Classifies the session on thd for epoch from the grants of the security context in
+// effect, which the caller knows to be the session's own (see session_epoch), and returns
+// its MCP state, or null. failed is set if an MCP session could not be marked; the caller
+// then refuses what it was called for, so nothing is run unguarded.
+//
+// A session that has an MCP state (of an earlier epoch) and still is an MCP session keeps
+// it, with what must outlast a re-attach: the character-set history, which is about the
+// prepared statements the session still has, and late_kill_ticket, whose KILL can still
+// arrive. What the state says about statements is void, the guard having seen neither
+// their ends nor what came after them. Only the command event finds such a state, at the
+// start of a client command, where no statement is open: the count and the pending
+// EXECUTE start again, and the watchdog ticket is dropped the way a statement's end
+// drops it (a ticket left registered would send its KILL to whatever the session runs
+// next). The time limit is applied again, a COM_RESET_CONNECTION not seen having reset
+// the session's variables. If the account is another one, a COM_CHANGE_USER was not
+// seen: the rest is reset as that event resets it.
+SessionState *classify_from_grants(MYSQL_THD thd, uintptr_t epoch,
+                                   unsigned long long connection_id, bool *failed) {
+  *failed = false;
+  SessionState *const before = session_state(thd);
+  const bool mcp = thd_has_grant(thd, kMcpUser) && !thd_has_grant(thd, kMcpAdmin);
+  if (mark_session(thd, mcp, epoch)) {  // a state that is no longer an MCP session's is dropped
+    *failed = mcp;
+    return nullptr;
+  }
+  SessionState *const state = session_state(thd);
+  if (state == nullptr) return nullptr;
+  std::string account = session_account(thd);
+  if (before != nullptr) {
+    unwatch(state, connection_id);
+    state->nesting = 0;
+    state->execute_pending = false;
+    state->in_call_statement = false;
+    if (account != state->account) {
+      state->call_seq = 0;
+      state->call_req.clear();
+      state->had_non_utf8_charset = false;
+      state->had_unmeasured_charset = false;
+    }
+  }
+  state->account = std::move(account);
+  state->applied_time_limit = kTimeLimitNotApplied;
+  apply_time_limit(thd, state);
+  return state;
+}
+
+// The MCP session state of thd at a statement or table access, or null if the session is
+// not (known to be) an MCP session. A state of an earlier epoch is returned as it is, and
+// a session without a classification of the current epoch is classified here only where
+// that is sound: see session_epoch. (What a state of an earlier epoch says about open
+// statements can be out of date. The query callback does not rely on it: it heals the
+// count and the watchdog ticket at every top-level start, as for a lost statement end.)
+// client_statement_start: the event is a top-level statement start. failed is set if an
+// MCP session could not be marked; the caller then refuses the statement, so it is never
+// run unguarded.
+SessionState *classify(MYSQL_THD thd, [[maybe_unused]] bool client_statement_start,
+                       bool *failed) {
   *failed = false;
   if (thd == nullptr || session_slot == nullptr) return nullptr;
   // Read once: what this call marks, it marks for the epoch it compared with.
   const uintptr_t epoch = session_epoch.load();
   void *const value = session_slot_value(thd);
-  if (is_not_mcp_marker(value)) {
-    if (value == not_mcp_marker(epoch)) return nullptr;
-  } else if (value != nullptr) {
-    auto *const known = static_cast<SessionState *>(value);
-    if (known->epoch == epoch) return known;
-    // An MCP session's state from before a re-attach: the session starts again, like one
-    // the guard has not seen (whatever was open in it, the guard did not see end).
-    mysql_service_mysql_thd_store->set(thd, session_slot, nullptr);
-    drop_state(known);
-  }
-  const bool mcp = thd_has_grant(thd, kMcpUser) && !thd_has_grant(thd, kMcpAdmin);
-  if (mark_session(thd, mcp, epoch)) {
-    *failed = mcp;
-    return nullptr;
-  }
-  SessionState *state = session_state(thd);
-  if (state != nullptr) {
-    state->account = session_account(thd);
-    apply_time_limit(thd, state);
-  }
-  return state;
+  if (value == not_mcp_marker(epoch)) return nullptr;
+  if (value != nullptr && !is_not_mcp_marker(value)) return static_cast<SessionState *>(value);
+#ifndef MCP_GUARD_COMMAND_EVENTS
+  if (client_statement_start) return classify_from_grants(thd, epoch, 0, failed);
+#endif
+  if (serves_no_client_command(thd)) return classify_from_grants(thd, epoch, 0, failed);
+  return nullptr;
 }
 
 }  // namespace
@@ -1532,14 +1615,33 @@ bool Event_tracking_connection_implementation::callback(
   }
 }
 
-#ifndef MCP_GUARD_READS_SESSION_VARIABLES
-// Command events: COM_RESET_CONNECTION resets session variables (raising no connection
-// event), so the time limit is applied again at the next statement.
+#ifdef MCP_GUARD_COMMAND_EVENTS
+// Command events. At the start of a command a session without a classification of the
+// current epoch is classified (see session_epoch); every command of every session comes
+// through here, so the sessions that have one are passed first. At the end of a
+// COM_RESET_CONNECTION, which resets session variables (raising no connection event),
+// the time limit is marked to be applied again at the next statement.
 mysql_event_tracking_command_subclass_t Event_tracking_command_implementation::filtered_sub_events =
-    EVENT_TRACKING_COMMAND_START;
+    0;
 
 bool Event_tracking_command_implementation::callback(
     const mysql_event_tracking_command_data *data) {
+  if (data->event_subclass == EVENT_TRACKING_COMMAND_START) {
+    MYSQL_THD thd = current_thd_or_null();
+    if (thd == nullptr || session_slot == nullptr) return false;
+    const uintptr_t epoch = session_epoch.load();
+    void *const value = session_slot_value(thd);
+    if (value == not_mcp_marker(epoch)) return false;
+    if (value != nullptr && !is_not_mcp_marker(value) &&
+        static_cast<SessionState *>(value)->epoch == epoch)
+      return false;
+    bool failed = false;
+    classify_from_grants(thd, epoch, data->connection_id, &failed);
+    if (failed)  // could not mark an MCP session: fail closed, the command does not run
+      return deny("mcp_guard", statements_denied, data->connection_id,
+                  "command refused: session state unavailable");
+    return false;
+  }
   if (data->status != 0) return false;
   static constexpr std::string_view kReset = "Reset Connection";
   const std::string_view command(data->command.str ? data->command.str : "",
@@ -1597,7 +1699,8 @@ bool Event_tracking_query_implementation::callback(const mysql_event_tracking_qu
     }
   }
   bool failed = false;
-  SessionState *state = classify(thd, &failed);
+  SessionState *state =
+      classify(thd, data->event_subclass == EVENT_TRACKING_QUERY_START, &failed);
   if (failed)
     return deny("mcp_guard", statements_denied, data->connection_id,
                 "statement refused: session state unavailable");
@@ -1883,7 +1986,7 @@ bool Event_tracking_table_access_implementation::callback(
     const mysql_event_tracking_table_access_data *data) {
   MYSQL_THD thd = current_thd_or_null();
   bool failed = false;
-  SessionState *state = classify(thd, &failed);
+  SessionState *state = classify(thd, false, &failed);
   if (failed)
     return deny("mcp_guard", table_access_denied, data->connection_id,
                 "table access refused: session state unavailable");
@@ -2143,7 +2246,7 @@ char *mcp_guard_reattach(UDF_INIT *, UDF_ARGS *, char *result, unsigned long *le
     return reattach_error(is_null, error,
                           "an UNINSTALL COMPONENT of the guard is still running; try again");
   mysql_service_registry->release(probe);
-  // Every session is classified again at its next statement: see session_epoch.
+  // Every session's classification is void from here on: see session_epoch.
   ++session_epoch;
   my_h_service loaded = nullptr;
   if (mysql_service_registry->acquire("dynamic_loader_services_loaded_notification", &loaded) ||
@@ -2151,7 +2254,7 @@ char *mcp_guard_reattach(UDF_INIT *, UDF_ARGS *, char *result, unsigned long *le
     return reattach_error(is_null, error,
                           "the server's load notification service is not available");
   const char *services[] = {
-#ifndef MCP_GUARD_READS_SESSION_VARIABLES
+#ifdef MCP_GUARD_COMMAND_EVENTS
       "event_tracking_command.mcp_guard",
 #endif
       "event_tracking_connection.mcp_guard", "event_tracking_global_variable.mcp_guard",
@@ -2419,7 +2522,7 @@ mysql_service_status_t mcp_guard_init() {
 
 }  // namespace
 
-#ifndef MCP_GUARD_READS_SESSION_VARIABLES
+#ifdef MCP_GUARD_COMMAND_EVENTS
 IMPLEMENTS_SERVICE_EVENT_TRACKING_COMMAND(mcp_guard);
 #endif
 IMPLEMENTS_SERVICE_EVENT_TRACKING_CONNECTION(mcp_guard);
@@ -2430,7 +2533,7 @@ BEGIN_SERVICE_IMPLEMENTATION(mcp_guard, dynamic_loader_services_unload_notificat
 unload_notify END_SERVICE_IMPLEMENTATION();
 
 BEGIN_COMPONENT_PROVIDES(mcp_guard)
-#ifndef MCP_GUARD_READS_SESSION_VARIABLES
+#ifdef MCP_GUARD_COMMAND_EVENTS
 PROVIDES_SERVICE_EVENT_TRACKING_COMMAND(mcp_guard),
 #endif
     PROVIDES_SERVICE_EVENT_TRACKING_CONNECTION(mcp_guard),
