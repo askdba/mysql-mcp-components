@@ -33,7 +33,8 @@
 // option ..."), like the server's own read_only. SET GLOBAL / PERSIST of mcp.* needs
 // MCP_ADMIN on top of SYSTEM_VARIABLES_ADMIN. Status variables: mcp.sessions_connected,
 // mcp.statements_total, mcp.statements_denied, mcp.table_access_denied,
-// mcp.watchdog_kills, mcp.detached.
+// mcp.watchdog_kills, mcp.detached. SELECT mcp_guard_reattach() puts a guard that a failed
+// UNINSTALL COMPONENT has left detached back to work (see unload_notify).
 
 #include <mysql/components/component_implementation.h>
 #include <mysql/components/service_implementation.h>
@@ -56,6 +57,7 @@
 #include <mysql/components/services/pfs_plugin_table_service.h>
 #include <mysql/components/services/reference_caching.h>
 #include <mysql/components/services/security_context.h>
+#include <mysql/components/services/udf_registration.h>
 #include "mysql_version.h"
 // From 9.0 the session's max_execution_time can be read (mysql_system_variable_reader), so a
 // COM_RESET_CONNECTION that clears it is caught at the next statement of the MCP session; the
@@ -79,6 +81,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
+#include <cctype>
 #include <cstring>
 #include <map>
 #include <memory>
@@ -130,6 +133,9 @@ REQUIRES_SERVICE_PLACEHOLDER(pfs_plugin_table_v1);
 REQUIRES_SERVICE_PLACEHOLDER(pfs_plugin_column_string_v2);
 REQUIRES_SERVICE_PLACEHOLDER(pfs_plugin_column_bigint_v1);
 REQUIRES_SERVICE_PLACEHOLDER(pfs_plugin_column_timestamp_v2);
+REQUIRES_SERVICE_PLACEHOLDER(udf_registration);
+// The component's own handle on the registry (defined by BEGIN_COMPONENT_REQUIRES, below).
+extern REQUIRES_SERVICE_PLACEHOLDER(registry);
 
 // LogEvent() uses these.
 SERVICE_TYPE(log_builtins) *log_bi = nullptr;
@@ -146,6 +152,8 @@ constexpr int kErSpecificAccessDenied = 1227;
 // ER_LOG_PRINTF_MSG: the error log code for a free-form component message (MY-011071 on
 // 8.4, 9.7 and 26.10).
 constexpr int kErLogPrintfMsg = 11071;
+// ER_UDF_ERROR: "%s UDF failed; %s" (8.4, 9.7 and 26.10).
+constexpr int kErUdfError = 3200;
 
 constexpr const char *kMcpUser = "MCP_USER";
 constexpr const char *kMcpAdmin = "MCP_ADMIN";
@@ -235,6 +243,10 @@ unsigned long opt_test_slow_rekill_ms = 0;
 // the session slot, 4 the status variables. It fires once and resets itself: the
 // variable may be gone when the UNINSTALL is repeated.
 unsigned long opt_test_fail_deinit = 0;
+// Test-only: mcp_guard_reattach() sleeps this many milliseconds once it has found the
+// guard detached, before it sends anything: a re-attach that another session's UNINSTALL
+// COMPONENT comes into.
+unsigned long opt_test_reattach_delay_ms = 0;
 bool test_fail_deinit_at(unsigned long step) {
   if (opt_test_fail_deinit != step) return false;
   opt_test_fail_deinit = 0;
@@ -299,6 +311,7 @@ bool test_kill_delay_registered = false;
 bool test_late_kill_registered = false;
 bool test_slow_rekill_registered = false;
 bool test_fail_deinit_registered = false;
+bool test_reattach_delay_registered = false;
 #endif
 bool allowed_registered = false;
 bool time_registered = false;
@@ -380,6 +393,13 @@ bool unregister_sysvars() {
       failed = true;
     else
       test_fail_deinit_registered = false;
+  }
+  if (test_reattach_delay_registered) {
+    if (mysql_service_component_sys_variable_unregister->unregister_variable(
+            "mcp", "test_reattach_delay_ms"))
+      failed = true;
+    else
+      test_reattach_delay_registered = false;
   }
 #endif
   return failed;
@@ -522,6 +542,13 @@ bool register_sysvars() {
             nullptr, nullptr, &delay_arg, &opt_test_slow_rekill_ms))
       return true;
     test_slow_rekill_registered = true;
+    if (mysql_service_component_sys_variable_register->register_variable(
+            "mcp", "test_reattach_delay_ms",
+            PLUGIN_VAR_LONG | PLUGIN_VAR_UNSIGNED | PLUGIN_VAR_RQCMDARG,
+            "Test only: milliseconds mcp_guard_reattach() waits before it sends anything",
+            nullptr, nullptr, &delay_arg, &opt_test_reattach_delay_ms))
+      return true;
+    test_reattach_delay_registered = true;
   }
   {
     INTEGRAL_CHECK_ARG(ulong) fail_arg;
@@ -555,7 +582,8 @@ static_assert(sizeof(std::atomic<long long>) == sizeof(long long),
 // ON from the moment the server announces that it unloads this component (unload_notify,
 // below): from then on it shows the guard no event. A value that can still be read
 // belongs to an UNINSTALL COMPONENT that is running or has failed; after a failed one the
-// guard is loaded, with its variables, and enforces nothing.
+// guard is loaded, with its variables, and enforces nothing, until mcp_guard_reattach()
+// has put it back and turned this OFF. Written under detach_mutex (below).
 std::atomic<bool> detached{false};
 static_assert(sizeof(std::atomic<bool>) == sizeof(bool),
               "the status variable reads the atomic as a plain bool");
@@ -856,6 +884,7 @@ void test_apply_slow_rekill() {
 constexpr unsigned long kTimeLimitNotApplied = ~0UL;
 
 struct SessionState {
+  uintptr_t epoch = 0;  // session_epoch when the session was classified
   unsigned long applied_time_limit = kTimeLimitNotApplied;  // last mcp.max_execution_time_ms set
   std::string account;              // priv_user@priv_host
   unsigned long long call_seq = 0;  // performance_schema.mcp_tool_calls row of the current call
@@ -895,12 +924,22 @@ struct SessionState {
 
 mysql_thd_store_slot session_slot = nullptr;
 
-// The slot holds an MCP session's state, kNotMcp for a session classified as not MCP, or
+// The slot holds an MCP session's state, a marker for a session classified as not MCP, or
 // null for a session not classified yet. Sessions opened without connection events (the
 // "local" sessions of the command services, which components such as component_mcp open
 // with an impersonated account) are classified at their first statement.
-SessionState not_mcp_marker;
-SessionState *const kNotMcp = &not_mcp_marker;
+//
+// A classification is good for one epoch. A re-attach (mcp_guard_reattach, below) starts
+// a new one: while the guard was detached it saw no connection event, so a session may
+// have changed its account (COM_CHANGE_USER) under a state or a marker that no longer
+// fits it. A state or marker of an earlier epoch therefore counts as no classification,
+// and the session is classified again, from its grants, at the first statement the guard
+// sees of it (classify()), which is what a session connected before INSTALL COMPONENT
+// gets. The marker is the epoch in an odd value, which no SessionState address is.
+std::atomic<uintptr_t> session_epoch{0};
+
+void *not_mcp_marker(uintptr_t epoch) { return reinterpret_cast<void *>((epoch << 1) | 1); }
+bool is_not_mcp_marker(const void *p) { return (reinterpret_cast<uintptr_t>(p) & 1) != 0; }
 
 // The session's watched statement has ended (or lost its end): drop its ticket. See
 // StatementWatchdog for what this waits for, and for the one case in which the
@@ -915,56 +954,57 @@ void unwatch(SessionState *state, unsigned long long connection_id) {
   state->watch_ticket = 0;
 }
 
-// Frees an MCP session's state (the only allocated kind) and uncounts it.
+// Frees an MCP session's state and uncounts it.
 void drop_state(SessionState *state) {
-  if (state == nullptr || state == kNotMcp) return;
+  if (state == nullptr) return;
   statement_watchdog.remove(state->watch_ticket);
   delete state;
   --sessions_connected;
 }
 
-// Called by the server when the THD ends with a state still attached; command-service
+// Called by the server when the THD ends with a value still in the slot; command-service
 // sessions end this way, without a disconnect event.
-int free_session_slot(void *state) {
-  drop_state(static_cast<SessionState *>(state));
+int free_session_slot(void *value) {
+  if (!is_not_mcp_marker(value)) drop_state(static_cast<SessionState *>(value));
   return 0;
 }
 
-SessionState *raw_session_state(MYSQL_THD thd) {
+// What the slot of thd holds: a SessionState, a marker, or null.
+void *session_slot_value(MYSQL_THD thd) {
   if (thd == nullptr || session_slot == nullptr) return nullptr;
-  return static_cast<SessionState *>(mysql_service_mysql_thd_store->get(thd, session_slot));
+  return mysql_service_mysql_thd_store->get(thd, session_slot);
 }
 
-// The MCP session state of thd, or null if it is not an MCP session (or not classified).
+// The MCP session state of thd, of whatever epoch, or null if the slot holds none.
 SessionState *session_state(MYSQL_THD thd) {
-  SessionState *state = raw_session_state(thd);
-  return state == kNotMcp ? nullptr : state;
+  void *const value = session_slot_value(thd);
+  return is_not_mcp_marker(value) ? nullptr : static_cast<SessionState *>(value);
 }
 
-
-// Returns true on failure. An MCP session that cannot be marked would not be guarded, so
-// the caller refuses it.
-bool mark_session(MYSQL_THD thd, bool mcp) {
+// Marks the session as MCP or not, for epoch. Returns true on failure. An MCP session
+// that cannot be marked would not be guarded, so the caller refuses it.
+bool mark_session(MYSQL_THD thd, bool mcp, uintptr_t epoch) {
   if (session_slot == nullptr) return mcp;
-  SessionState *state = session_state(thd);
-  if ((state != nullptr) == mcp) {
-    // Already right; an unclassified non-MCP session still gets the marker.
-    if (!mcp && raw_session_state(thd) == nullptr)
-      mysql_service_mysql_thd_store->set(thd, session_slot, kNotMcp);
-    return false;
-  }
+  void *const value = session_slot_value(thd);
+  SessionState *state = is_not_mcp_marker(value) ? nullptr : static_cast<SessionState *>(value);
   if (mcp) {
+    if (state != nullptr) {
+      state->epoch = epoch;
+      return false;
+    }
     state = new (std::nothrow) SessionState();
     if (state == nullptr) return true;
+    state->epoch = epoch;
     if (mysql_service_mysql_thd_store->set(thd, session_slot, state)) {
       delete state;
       return true;
     }
     ++sessions_connected;
-  } else {
-    mysql_service_mysql_thd_store->set(thd, session_slot, kNotMcp);
-    drop_state(state);
+    return false;
   }
+  if (value != not_mcp_marker(epoch))
+    mysql_service_mysql_thd_store->set(thd, session_slot, not_mcp_marker(epoch));
+  drop_state(state);
   return false;
 }
 
@@ -1407,15 +1447,25 @@ void apply_time_limit(MYSQL_THD thd, SessionState *state,
 SessionState *classify(MYSQL_THD thd, bool *failed) {
   *failed = false;
   if (thd == nullptr || session_slot == nullptr) return nullptr;
-  SessionState *state = raw_session_state(thd);
-  if (state == kNotMcp) return nullptr;
-  if (state != nullptr) return state;
+  // Read once: what this call marks, it marks for the epoch it compared with.
+  const uintptr_t epoch = session_epoch.load();
+  void *const value = session_slot_value(thd);
+  if (is_not_mcp_marker(value)) {
+    if (value == not_mcp_marker(epoch)) return nullptr;
+  } else if (value != nullptr) {
+    auto *const known = static_cast<SessionState *>(value);
+    if (known->epoch == epoch) return known;
+    // An MCP session's state from before a re-attach: the session starts again, like one
+    // the guard has not seen (whatever was open in it, the guard did not see end).
+    mysql_service_mysql_thd_store->set(thd, session_slot, nullptr);
+    drop_state(known);
+  }
   const bool mcp = thd_has_grant(thd, kMcpUser) && !thd_has_grant(thd, kMcpAdmin);
-  if (mark_session(thd, mcp)) {
+  if (mark_session(thd, mcp, epoch)) {
     *failed = mcp;
     return nullptr;
   }
-  state = session_state(thd);
+  SessionState *state = session_state(thd);
   if (state != nullptr) {
     state->account = session_account(thd);
     apply_time_limit(thd, state);
@@ -1438,6 +1488,7 @@ bool Event_tracking_connection_implementation::callback(
     const mysql_event_tracking_connection_data *data) {
   MYSQL_THD thd = current_thd_or_null();
   if (thd == nullptr) return false;
+  const uintptr_t epoch = session_epoch.load();
   switch (data->event_subclass) {
     case EVENT_TRACKING_CONNECTION_CONNECT:
     case EVENT_TRACKING_CONNECTION_CHANGE_USER: {
@@ -1446,10 +1497,10 @@ bool Event_tracking_connection_implementation::callback(
       // F5: the watchdog's internal kill session is exempt from the admission switch;
       // ordinary MCP sessions are refused exactly as before.
       if (mcp && !opt_enabled && !tls_watchdog_internal) {
-        mark_session(thd, false);  // refused: no disconnect event follows
+        mark_session(thd, false, epoch);  // refused: no disconnect event follows
         return deny("mcp.enabled", statements_denied, data->connection_id, "connection refused");
       }
-      if (mark_session(thd, mcp))  // could not mark an MCP session: fail closed
+      if (mark_session(thd, mcp, epoch))  // could not mark an MCP session: fail closed
         return deny("mcp_guard", statements_denied, data->connection_id,
                     "connection refused: session state unavailable");
       if (mcp) {
@@ -1474,7 +1525,7 @@ bool Event_tracking_connection_implementation::callback(
       return false;
     }
     case EVENT_TRACKING_CONNECTION_DISCONNECT:
-      mark_session(thd, false);
+      mark_session(thd, false, epoch);
       return false;
     default:
       return false;
@@ -1602,7 +1653,7 @@ bool Event_tracking_query_implementation::callback(const mysql_event_tracking_qu
   //    MCP session can only reach such a program with mcp.read_only off, where a stored
   //    function already reads past the schema rules (docs, Limits);
   //  - a session that was connected, and prepared statements, before INSTALL COMPONENT
-  //    (its history is unknown; nothing guarded it then).
+  //    or while the guard was detached (its history is unknown; nothing guarded it then).
   std::string client_charset;
   const bool charset_known = session_client_charset(thd, &client_charset);
   if (!charset_known ||
@@ -1868,8 +1919,8 @@ bool Event_tracking_table_access_implementation::callback(
 namespace {
 
 // An unload of this component that does not complete leaves the guard installed in name
-// only, and the server gives it no way to know or to undo it. In order (8.4.11, 9.7.2 and
-// 26.10.0, components/libminchassis/dynamic_loader.cc, unload_do_lock_provided_services):
+// only, and the server does not undo it. In order (8.4.11, 9.7.2 and 26.10.0,
+// components/libminchassis/dynamic_loader.cc, unload_do_lock_provided_services):
 //  1. the server announces the unload (dynamic_loader_services_unload_notification): the
 //     reference cache puts the implementation name "mcp_guard" on the ignore list of every
 //     event channel (reference_cache/channel.cc, service_notification) and the server
@@ -1881,13 +1932,21 @@ namespace {
 //  3. it calls deinit, and gives up (error 3538) if deinit fails.
 // Nothing undoes step 1 when step 2 or 3 fails: only a load notification does, and the
 // server sends one only after a successful INSTALL COMPONENT, which it refuses (error
-// 3529) while the component is loaded. Until an UNINSTALL COMPONENT succeeds and the
-// guard is installed again, or the server restarts, MCP sessions run unchecked under
+// 3529) while the component is loaded. Until then MCP sessions run unchecked under
 // variables that say the guard is on.
-// The guard is one of the consumers of that notification so that this state can at least
-// be seen: mcp.detached turns ON at step 1 and stays readable through every failure
-// (step 2 never reaches the guard otherwise), and the error log says what follows. A
-// shutdown unloads the same way, with no client thread: nothing is logged then.
+// The guard is one of the consumers of that notification so that this state can be seen
+// and ended: mcp.detached turns ON at step 1 and stays readable through every failure
+// (step 2 never reaches the guard otherwise), the error log says what follows, and the
+// notifications are counted for mcp_guard_reattach() (below), which sends the load
+// notifications the server did not. A shutdown unloads the same way, with no client
+// thread: nothing is logged then.
+std::mutex detach_mutex;
+// Unload notifications and failed deinits so far: a re-attach that finds another one
+// when it is done has not ended the state it began in.
+unsigned long long detach_seq = 0;
+// Unload notifications not yet answered by a load notification.
+unsigned pending_unloads = 0;
+
 DEFINE_BOOL_METHOD(unload_notify, (const char **services, unsigned int count)) {
   static constexpr std::string_view kOurs = ".mcp_guard";
   bool ours = false;
@@ -1897,7 +1956,12 @@ DEFINE_BOOL_METHOD(unload_notify, (const char **services, unsigned int count)) {
            name.compare(name.size() - kOurs.size(), kOurs.size(), kOurs) == 0;
   }
   if (!ours) return false;
-  detached = true;
+  {
+    std::lock_guard<std::mutex> lock(detach_mutex);
+    ++detach_seq;
+    ++pending_unloads;
+    detached = true;
+  }
   if (log_bi != nullptr && current_thd_or_null() != nullptr)
     LogEvent()
         .type(LOG_TYPE_ERROR)
@@ -1908,8 +1972,242 @@ DEFINE_BOOL_METHOD(unload_notify, (const char **services, unsigned int count)) {
         .message("mcp_guard: UNINSTALL COMPONENT: the server has taken the guard off its "
                  "event channels, so MCP sessions are not restricted from here on. If the "
                  "UNINSTALL fails, the guard stays loaded and still enforces nothing (status "
-                 "variable mcp.detached = ON) until an UNINSTALL COMPONENT succeeds and the "
-                 "guard is installed again, or the server restarts");
+                 "variable mcp.detached = ON) until SELECT mcp_guard_reattach() puts it back, "
+                 "or an UNINSTALL COMPONENT succeeds and the guard is installed again, or "
+                 "the server restarts");
+  return false;
+}
+
+// ----- mcp_guard_reattach() -----------------------------------------------------------
+//
+// SELECT mcp_guard_reattach() ends the detached state without an UNINSTALL COMPONENT that
+// succeeds: it sends the server the load notification (dynamic_loader_services_loaded_
+// notification, the one the dynamic loader sends after INSTALL COMPONENT) for the guard's
+// event services. The reference cache then takes "mcp_guard" off the channels' ignore
+// lists and invalidates every session's event cache, and the server counts the consumer
+// again. It needs MCP_ADMIN and what SET GLOBAL needs (SYSTEM_VARIABLES_ADMIN or SUPER),
+// checked here: a detached guard gets no global-variable event to check anything with,
+// and the server checks no privilege for a loadable function.
+//
+// A function, not a system variable. A variable's check and update functions run under
+// LOCK_system_variables_hash (set_var.cc, System_variable_tracker::
+// visit_component_variable), and the notification reads the component registry (the
+// reference cache counts and acquires services). On 8.4 an UNINSTALL COMPONENT of any
+// component holds the registry's write lock through that component's deinit, which
+// unregisters its variables under the write lock of the same hash (component_sys_var_
+// service.cc, unregister_variable): the two wait for each other for good (seen on
+// 8.4.11, with a variable whose update function acquired a registry service, against an
+// UNINSTALL COMPONENT of component_validate_password). A function called in a SELECT
+// runs under neither lock. What it costs: the server does not unregister a function while a statement that calls
+// it is executing (a prepared statement that is not being executed does not hold it),
+// so an UNINSTALL COMPONENT that comes into a re-attach fails in deinit. deinit
+// unregisters the function first for that reason: nothing else is undone yet, and no
+// re-attach is running or can begin once that has succeeded.
+//
+// One load notification for each unload notification received (pending_unloads): the
+// server's count of consumers per event class goes down by one, not below 0, with every
+// unload notification, also when another component consumes the same class. Fewer would
+// leave the count below the number of consumers, and the server raises no event for a
+// class whose count is 0: the other consumer would see nothing once the guard is
+// uninstalled. More than were taken off (the count stopped at 0) leaves it too high,
+// which costs a lookup that finds no consumer and nothing else.
+//
+// The guard has all it enforces with whenever the function exists: init registers it
+// last, and a deinit that fails after it has unregistered the function puts it back only
+// if nothing the guard enforces with is undone (mcp_guard_teardown_paused).
+constexpr const char *kReattachFunction = "mcp_guard_reattach";
+bool reattach_registered = false;
+std::mutex reattach_mutex;  // one re-attach at a time
+
+char *reattach_error(unsigned char *is_null, unsigned char *error, const char *what) {
+  mysql_error_service_emit_printf(mysql_service_mysql_runtime_error, kErUdfError, 0,
+                                  kReattachFunction, what);
+  *is_null = 1;
+  *error = 1;
+  return nullptr;
+}
+
+char *reattach_done(char *result, unsigned long *length, const char *what) {
+  *length = static_cast<unsigned long>(std::strlen(what));
+  std::memcpy(result, what, *length);  // the server's buffer holds 255 bytes
+  return result;
+}
+
+// True if the statement being executed is SELECT mcp_guard_reattach() and nothing else,
+// which is what keeps the function away from the lock described above: a SET evaluates
+// its value under it when the variable is a component's or a plugin's, and the value can
+// call the function directly or through a stored function. What is looked at is the
+// "sql_text" attribute (THD::query()): the client's statement, or, while a stored
+// program runs a statement of its own, that statement. A SET, a DO and a stored
+// function's RETURN or SET therefore show the client's statement, which is not this
+// one, and a SELECT inside a stored function has an INTO (the server lets a function,
+// and a procedure a function calls, return no result set). What passes besides the
+// client's own statement is the same SELECT in a procedure that is CALLed and in a
+// prepared statement, neither of which a SET can reach.
+// Not the "sql_command" attribute: it says "select" for a SELECT ... INTO inside a stored
+// function as well, and the server crashes when asked for it inside a stored function's
+// RETURN (mysql_thd_attributes_imp.cc: SQLCOM_END has no name, and its strlen is taken).
+bool statement_is_reattach(MYSQL_THD thd) {
+  my_h_string value = nullptr;
+  if (mysql_service_mysql_thd_attributes->get(thd, "sql_text", &value) || value == nullptr)
+    return false;
+  char buffer[129] = {0};
+  const bool failed = mysql_service_mysql_string_converter->convert_to_buffer(
+      value, buffer, sizeof(buffer) - 1, "utf8mb4");
+  mysql_service_mysql_string_factory->destroy(value);
+  // A text that fills the buffer may have been cut: it is not this statement.
+  if (failed || std::strlen(buffer) >= sizeof(buffer) - 1) return false;
+  const char *p = buffer;
+  const auto spaces = [&p] {
+    const char *const from = p;
+    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') ++p;
+    return p != from;
+  };
+  const auto word = [&p](const char *w) {
+    const size_t n = std::strlen(w);
+    for (size_t i = 0; i < n; ++i)
+      if (std::tolower(static_cast<unsigned char>(p[i])) != w[i]) return false;
+    p += n;
+    return true;
+  };
+  spaces();
+  if (!word("select") || !spaces() || !word(kReattachFunction)) return false;
+  spaces();
+  if (!word("(")) return false;
+  spaces();
+  if (!word(")")) return false;
+  spaces();
+  if (*p == ';') ++p;
+  spaces();
+  return *p == '\0';
+}
+
+bool mcp_guard_reattach_init(UDF_INIT *initid, UDF_ARGS *args, char *message) {
+  if (args->arg_count != 0) {
+    std::strcpy(message, "mcp_guard_reattach() takes no argument");
+    return true;
+  }
+  initid->const_item = false;  // never evaluated ahead of the statement's execution
+  initid->maybe_null = true;
+  return false;
+}
+
+char *mcp_guard_reattach(UDF_INIT *, UDF_ARGS *, char *result, unsigned long *length,
+                         unsigned char *is_null, unsigned char *error) {
+  MYSQL_THD thd = current_thd_or_null();
+  Security_context_handle ctx = nullptr;
+  if (thd == nullptr || mysql_service_mysql_thd_security_context->get(thd, &ctx) ||
+      ctx == nullptr || !thd_has_grant(thd, kMcpAdmin)) {
+    mysql_error_service_emit_printf(mysql_service_mysql_runtime_error, kErSpecificAccessDenied,
+                                    0, kMcpAdmin);
+    *is_null = 1;
+    *error = 1;
+    return nullptr;
+  }
+  bool super = false;
+  if (mysql_service_mysql_security_context_options->get(ctx, "privilege_super", &super))
+    super = false;
+  if (!super && !thd_has_grant(thd, "SYSTEM_VARIABLES_ADMIN")) {
+    mysql_error_service_emit_printf(mysql_service_mysql_runtime_error, kErSpecificAccessDenied,
+                                    0, "SUPER or SYSTEM_VARIABLES_ADMIN");
+    *is_null = 1;
+    *error = 1;
+    return nullptr;
+  }
+  // Only as a statement of its own; see statement_is_reattach().
+  if (!statement_is_reattach(thd))
+    return reattach_error(is_null, error, "call it in a SELECT statement of its own");
+  std::lock_guard<std::mutex> serial(reattach_mutex);
+  unsigned long long seq = 0;
+  unsigned loads = 0;
+  {
+    std::lock_guard<std::mutex> lock(detach_mutex);
+    // Not detached: no notification, which would count the guard twice.
+    if (!detached) return reattach_done(result, length, "not detached: nothing done");
+    seq = detach_seq;
+    // At least one: a deinit that failed after a re-attach sets mcp.detached without an
+    // unload notification of its own.
+    loads = std::max(1U, pending_unloads);
+  }
+#ifdef MCP_GUARD_TEST_HOOKS
+  if (opt_test_reattach_delay_ms != 0)
+    std::this_thread::sleep_for(std::chrono::milliseconds(opt_test_reattach_delay_ms));
+#endif
+  // The guard's services must be in the registry: on 9.7 and 26.10 an UNINSTALL COMPONENT
+  // unregisters them before deinit and registers them again after a deinit that failed.
+  // A notification sent in between would have the sessions refresh their event caches
+  // without the guard, and nothing would make them refresh again.
+  my_h_service probe = nullptr;
+  if (mysql_service_registry->acquire("event_tracking_query.mcp_guard", &probe) ||
+      probe == nullptr)
+    return reattach_error(is_null, error,
+                          "an UNINSTALL COMPONENT of the guard is still running; try again");
+  mysql_service_registry->release(probe);
+  // Every session is classified again at its next statement: see session_epoch.
+  ++session_epoch;
+  my_h_service loaded = nullptr;
+  if (mysql_service_registry->acquire("dynamic_loader_services_loaded_notification", &loaded) ||
+      loaded == nullptr)
+    return reattach_error(is_null, error,
+                          "the server's load notification service is not available");
+  const char *services[] = {
+#ifndef MCP_GUARD_READS_SESSION_VARIABLES
+      "event_tracking_command.mcp_guard",
+#endif
+      "event_tracking_connection.mcp_guard", "event_tracking_global_variable.mcp_guard",
+      "event_tracking_query.mcp_guard", "event_tracking_table_access.mcp_guard"};
+  unsigned sent = 0;
+  while (sent < loads &&
+         !reinterpret_cast<SERVICE_TYPE(dynamic_loader_services_loaded_notification) *>(loaded)
+              ->notify(services, sizeof(services) / sizeof(services[0])))
+    ++sent;
+  mysql_service_registry->release(loaded);
+  bool interrupted = false;
+  {
+    std::lock_guard<std::mutex> lock(detach_mutex);
+    pending_unloads -= std::min(sent, pending_unloads);
+    interrupted = detach_seq != seq;
+    if (sent == loads && !interrupted) detached = false;
+  }
+  if (sent != loads)
+    return reattach_error(is_null, error,
+                          "the server did not take the load notification; mcp.detached "
+                          "is still ON");
+  if (interrupted)
+    return reattach_error(is_null, error,
+                          "an UNINSTALL COMPONENT of the guard began meanwhile; mcp.detached "
+                          "is still ON: try again when it has ended");
+  if (log_bi != nullptr)
+    LogEvent()
+        .type(LOG_TYPE_ERROR)
+        .prio(SYSTEM_LEVEL)
+        .errcode(kErLogPrintfMsg)
+        .subsys("mcp_guard")
+        .component("component: mcp_guard")
+        .message("mcp_guard: re-attached by %s with mcp_guard_reattach(): the server shows "
+                 "the guard statements again and MCP sessions are restricted (status "
+                 "variable mcp.detached = OFF)",
+                 session_account(thd).c_str());
+  return reattach_done(result, length, "re-attached");
+}
+
+bool register_reattach_function() {
+  if (mysql_service_udf_registration->udf_register(
+          kReattachFunction, STRING_RESULT, reinterpret_cast<Udf_func_any>(mcp_guard_reattach),
+          mcp_guard_reattach_init, nullptr))
+    return true;
+  reattach_registered = true;
+  return false;
+}
+
+// Returns true if the function is in use and so could not be unregistered.
+bool unregister_reattach_function() {
+  if (!reattach_registered) return false;
+  int was_present = 0;
+  if (mysql_service_udf_registration->udf_unregister(kReattachFunction, &was_present) &&
+      was_present != 0)
+    return true;
+  reattach_registered = false;
   return false;
 }
 
@@ -1946,6 +2244,11 @@ bool pin_library() {
 // code the server is about to unmap); ~StatementWatchdog then covers the process exit.
 // A deinit that fails for another reason before the watchdog is stopped leaves it
 // running, so it is resumed.
+// The two steps that do fail come first, so that such a failure leaves the guard with
+// all it enforces with and mcp_guard_reattach() can put it back to work: the function
+// (in use) and performance_schema.mcp_tool_calls (a metadata lock). A failure after them
+// has not been seen; it leaves the guard without the function, and ends as before:
+// UNINSTALL COMPONENT again until it succeeds, then INSTALL COMPONENT.
 const char *mcp_guard_teardown() {
   const bool quiet = statement_watchdog.pause();
   if (!quiet) {
@@ -1972,18 +2275,31 @@ const char *mcp_guard_teardown() {
 }
 
 const char *mcp_guard_teardown_paused(bool watchdog_quiet) {
-  // Variables first: if one cannot be unregistered the library stays loaded (its update
-  // callback is still referenced), so keep everything else, including the session marker
-  // the event callbacks enforce with, in place and fail.
+  // The function first: while a statement uses it nothing is undone, and once it is
+  // unregistered no re-attach is running or can begin.
+  const bool had_function = reattach_registered;
+  if (unregister_reattach_function())
+    return "the function mcp_guard_reattach() is in use (a statement that calls it is "
+           "running)";
+  // The table's callbacks are in this library. The server drops the table like any other
+  // and waits for a session that holds a metadata lock on it (one that read it in a
+  // transaction still open), up to the lock_wait_timeout of the UNINSTALL's session.
+  // When that fails the server has the table half dropped (pfs_plugin_table.cc,
+  // pfs_delete_tables_v1: its share stays "in purgatory", and add_tables refuses the
+  // name): reading it fails with error 1146 until a later drop succeeds. Nothing the
+  // guard enforces with is undone, so the function is put back.
+  if (unregister_call_table()) {
+    if (had_function) register_reattach_function();
+    return "performance_schema.mcp_tool_calls could not be dropped (it cannot be read "
+           "until the guard has been uninstalled and installed again)";
+  }
+  // If a variable cannot be unregistered the library stays loaded (its update callback
+  // is still referenced), so keep the rest, including the session marker the event
+  // callbacks enforce with, in place and fail.
 #ifdef MCP_GUARD_TEST_HOOKS
   if (test_fail_deinit_at(2)) return "a system variable could not be unregistered";
 #endif
   if (unregister_sysvars()) return "a system variable could not be unregistered";
-  // Its callbacks are in this library. The server drops the table like any other and
-  // waits for a session that holds a metadata lock on it (one that read it in a
-  // transaction still open), up to the lock_wait_timeout of the UNINSTALL's session.
-  if (unregister_call_table())
-    return "performance_schema.mcp_tool_calls could not be dropped";
   call_log.resize(0);
   const char *failed = nullptr;
   if (session_slot != nullptr) {
@@ -2028,6 +2344,14 @@ const char *mcp_guard_teardown_paused(bool watchdog_quiet) {
 mysql_service_status_t mcp_guard_deinit() {
   const char *const what = mcp_guard_teardown();
   if (what == nullptr) return 0;
+  {
+    // Also for a re-attach that came between this unload's notification and here: on 9.7
+    // and 26.10 the guard's services were out of the registry meanwhile, so sessions may
+    // have refreshed their event caches without it.
+    std::lock_guard<std::mutex> lock(detach_mutex);
+    ++detach_seq;
+    detached = true;
+  }
   if (log_bi != nullptr)
     LogEvent()
         .type(LOG_TYPE_ERROR)
@@ -2037,17 +2361,25 @@ mysql_service_status_t mcp_guard_deinit() {
         .component("component: mcp_guard")
         .message("mcp_guard: the unload failed: %s. The guard stays loaded, but the server "
                  "shows it no statement any more: MCP sessions are NOT restricted (status "
-                 "variable mcp.detached = ON). Repeat UNINSTALL COMPONENT "
-                 "'file://component_mcp_guard' until it succeeds, then INSTALL COMPONENT it "
-                 "again, or restart the server",
-                 what);
+                 "variable mcp.detached = ON). %s",
+                 what,
+                 reattach_registered
+                     ? "Run SELECT mcp_guard_reattach() to have it enforce again, or repeat "
+                       "UNINSTALL COMPONENT 'file://component_mcp_guard'"
+                     : "Repeat UNINSTALL COMPONENT 'file://component_mcp_guard' until it "
+                       "succeeds, then INSTALL COMPONENT it again, or restart the server");
   return 1;
 }
 
 mysql_service_status_t mcp_guard_init() {
   log_bi = mysql_service_log_builtins;
   log_bs = mysql_service_log_builtins_string;
-  detached = false;  // a library that stayed mapped (pin_library) is installed again
+  {
+    // A library that stayed mapped (pin_library) is installed again.
+    std::lock_guard<std::mutex> lock(detach_mutex);
+    detached = false;
+    pending_unloads = 0;
+  }
   static const char kName[] = "max_execution_time";
   if (mysql_service_mysql_string_converter->convert_from_buffer(
           &max_execution_time_name, kName, sizeof(kName) - 1, "latin1"))
@@ -2074,6 +2406,11 @@ mysql_service_status_t mcp_guard_init() {
   if (!statement_watchdog.start()) {
     // The watchdog thread could not be created: fail the component's init cleanly rather
     // than let std::thread's exception escape into mysqld.
+    mcp_guard_teardown();
+    return 1;
+  }
+  // Last: the guard has all it enforces with whenever the function exists.
+  if (register_reattach_function()) {
     mcp_guard_teardown();
     return 1;
   }
@@ -2125,7 +2462,7 @@ REQUIRES_SERVICE(dynamic_privilege_register), REQUIRES_SERVICE(global_grants_che
     REQUIRES_SERVICE(mysql_audit_api_connection),
     REQUIRES_SERVICE(pfs_plugin_table_v1), REQUIRES_SERVICE(pfs_plugin_column_string_v2),
     REQUIRES_SERVICE(pfs_plugin_column_bigint_v1),
-    REQUIRES_SERVICE(pfs_plugin_column_timestamp_v2),
+    REQUIRES_SERVICE(pfs_plugin_column_timestamp_v2), REQUIRES_SERVICE(udf_registration),
     END_COMPONENT_REQUIRES();
 
 BEGIN_COMPONENT_METADATA(mcp_guard)
