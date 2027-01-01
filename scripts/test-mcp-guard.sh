@@ -66,13 +66,20 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# cmysql ARGS...: the mysql client in the container, with its stderr joined to its stdout
+# there. docker exec carries the two as separate streams and copies each on its own, so an
+# error and the result printed right after it can arrive in either order when they are
+# joined on this side (2>&1 here): "s ready s done ERROR 1290" for a statement that was
+# refused before 's done'. Checks that read the order of a session's output need it as the
+# client wrote it.
+cmysql() { docker exec -i "$CNAME" sh -c 'exec mysql "$@" 2>&1' mysql "$@"; }
 # as USER PASS SQL: run SQL over TCP; prints rows (tab-separated) or the client error.
 # The client charset is named: in the image's C locale the mysql client would pick latin1,
 # and the guard refuses every statement an MCP client sends under anything but utf8mb4.
-as() { docker exec -i "$CNAME" mysql --default-character-set=utf8mb4 -h127.0.0.1 -u"$1" -p"$2" -N --batch -e "$3" 2>&1 | grep -v "Using a password"; }
+as() { cmysql --default-character-set=utf8mb4 -h127.0.0.1 -u"$1" -p"$2" -N --batch -e "$3" 2>&1 | grep -v "Using a password"; }
 sql() { as root testpass "$1"; }
 # Over the unix socket: root@localhost carries the PROXY privilege, root@'%' (TCP) does not.
-sqllocal() { docker exec -i "$CNAME" mysql -uroot -ptestpass -N --batch -e "$1" 2>&1 | grep -v "Using a password"; }
+sqllocal() { cmysql -uroot -ptestpass -N --batch -e "$1" 2>&1 | grep -v "Using a password"; }
 # Over TCP, so readiness cannot be reported by the entrypoint's temporary init server.
 wait_ready() {
 	for _ in $(seq 1 90); do
@@ -100,7 +107,7 @@ docker cp "$SO" "$CNAME:$PLUGIN_DIR/component_mcp_guard.so" &&
 	docker exec -u 0 "$CNAME" chmod 0644 "$PLUGIN_DIR/component_mcp_guard.so"
 docker cp "$PROBE" "$CNAME:$PLUGIN_DIR/component_mcp_session_probe.so" &&
 	docker exec -u 0 "$CNAME" chmod 0644 "$PLUGIN_DIR/component_mcp_session_probe.so"
-out=$(docker exec -i "$CNAME" mysql -h127.0.0.1 -uroot -ptestpass <"$REPO/sql/mcp/mysql_mcp.sql" 2>&1 | grep -v "Using a password")
+out=$(cmysql -h127.0.0.1 -uroot -ptestpass <"$REPO/sql/mcp/mysql_mcp.sql" 2>&1 | grep -v "Using a password")
 [ -z "$out" ] && [ "$(sql "CALL mysql_mcp.version()")" = "1.0.0" ] || { echo "tool pack import failed: $out"; exit 1; }
 
 # --- lifecycle -----------------------------------------------------------------------------
@@ -124,13 +131,13 @@ GRANT EXECUTE ON mysql_mcp.* TO mcp@'%'; GRANT MCP_USER ON *.* TO mcp@'%';
 CREATE USER dba@'%' IDENTIFIED BY 'dbapass1'; GRANT ALL ON *.* TO dba@'%';
 CREATE USER app@'%' IDENTIFIED BY 'apppass1'; GRANT ALL ON d1.* TO app@'%';")
 out="$out$(printf 'DELIMITER $$\nCREATE FUNCTION d1.f_write() RETURNS INT DETERMINISTIC MODIFIES SQL DATA BEGIN INSERT INTO d1.t VALUES (99); RETURN 1; END$$\n' |
-	docker exec -i "$CNAME" mysql -h127.0.0.1 -uroot -ptestpass 2>&1 | grep -v "Using a password")"
+	cmysql -h127.0.0.1 -uroot -ptestpass 2>&1 | grep -v "Using a password")"
 expect "fixtures" "$out" "^$"
 expect "GRANT ALL after install includes MCP_USER and MCP_ADMIN" "$(sql "SHOW GRANTS FOR dba@'%'")" "MCP_ADMIN.*MCP_USER|MCP_USER.*MCP_ADMIN"
 mcp() { as mcp "${MCP_PASS}" "$1"; }
 # The same over a utf8mb4 connection: the image's client has no locale and connects as
 # latin1, under which the guard refuses any non-ASCII statement text.
-mcpu() { docker exec -i "$CNAME" mysql --default-character-set=utf8mb4 -h127.0.0.1 -umcp -p${MCP_PASS} -N --batch -e "$1" 2>&1 | grep -v "Using a password"; }
+mcpu() { cmysql --default-character-set=utf8mb4 -h127.0.0.1 -umcp -p${MCP_PASS} -N --batch -e "$1" 2>&1 | grep -v "Using a password"; }
 
 # --- MCP sessions: what is allowed --------------------------------------------------------
 expect "mcp: SELECT" "$(mcp "SELECT COUNT(*) FROM d1.t")" "^1$"
@@ -153,7 +160,7 @@ expect "tool pack routines are created under utf8mb4" "$(sql "SELECT COUNT(*) FR
 up_detect="SELECT ROUTINE_NAME, CHARACTER_SET_CLIENT FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA = 'mysql_mcp' AND CHARACTER_SET_CLIENT <> 'utf8mb4'"
 up_arg=$(printf '\346\225\260\346\215\256')
 up_logged() { docker logs "$CNAME" 2>&1 | grep -c 'mcp_guard: refused by mcp\.read_only (.*re-import mysql_mcp\.sql for the tool pack, under utf8mb4)'; }
-out=$(sed '/^SET NAMES utf8mb4;$/d' "$REPO/sql/mcp/mysql_mcp.sql" | docker exec -i "$CNAME" mysql --default-character-set=latin1 -h127.0.0.1 -uroot -ptestpass 2>&1 | grep -v "Using a password")
+out=$(sed '/^SET NAMES utf8mb4;$/d' "$REPO/sql/mcp/mysql_mcp.sql" | cmysql --default-character-set=latin1 -h127.0.0.1 -uroot -ptestpass 2>&1 | grep -v "Using a password")
 expect "upgrade: the tool pack imported as before, without SET NAMES, by a latin1 client" "$out" "^$"
 up_all=$(sql "SELECT COUNT(*) FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA = 'mysql_mcp'")
 up_found=$(sql "$up_detect")
@@ -173,7 +180,7 @@ expect "upgrade: mcp: a call with ASCII arguments runs" "$(mcp "CALL mysql_mcp.l
 # direct SELECT's row must be there, the prepared one's must not, and the one error must
 # be the EXECUTE's.
 up_out=$(printf "CALL mysql_mcp.list_tables('d1');\nPREPARE zz_up FROM 'SELECT ''prepared-%s''';\nEXECUTE zz_up;\nSELECT 'direct-%s';\nSELECT 'end';\n" "$up_arg" "$up_arg" |
-	docker exec -i "$CNAME" mysql --default-character-set=utf8mb4 -h127.0.0.1 -umcp -p${MCP_PASS} -N --batch --force 2>&1 | grep -v "Using a password")
+	cmysql --default-character-set=utf8mb4 -h127.0.0.1 -umcp -p${MCP_PASS} -N --batch --force 2>&1 | grep -v "Using a password")
 # up_only_execute_refused OUTPUT ARG: of the five statements above only the EXECUTE failed.
 up_only_execute_refused() {
 	[ "$(printf '%s\n' "$1" | grep -c '^ERROR')" = 1 ] &&
@@ -187,7 +194,7 @@ if up_only_execute_refused "$up_out" "$up_arg"; then
 else
 	bad "upgrade: mcp: after a call of that pack the session's prepared statement with non-ASCII text is refused, its other statements run" "got: $(printf '%s' "$up_out" | tr '\n' ' ' | head -c 300)"
 fi
-out=$(docker exec -i "$CNAME" mysql -h127.0.0.1 -uroot -ptestpass <"$REPO/sql/mcp/mysql_mcp.sql" 2>&1 | grep -v "Using a password")
+out=$(cmysql -h127.0.0.1 -uroot -ptestpass <"$REPO/sql/mcp/mysql_mcp.sql" 2>&1 | grep -v "Using a password")
 expect "upgrade: after importing mysql_mcp.sql again the documented query finds nothing" "$out$(sql "$up_detect")" "^$"
 expect "upgrade: mcp: and the call with a non-ASCII argument runs (EXECUTE ON mysql_mcp.* was kept)" "$(mcpu "CALL mysql_mcp.list_tables('$up_arg'); SELECT 'done'")" "^done$"
 expect "mcp: EXPLAIN" "$(mcp "EXPLAIN SELECT * FROM d1.t")" "SIMPLE|Table scan"
@@ -235,7 +242,7 @@ denied "mcp: PREPARE while performance_schema is current" "$(mcp "USE performanc
 denied "mcp: WITH nested in a CTE body cannot pass a PFS table off as a CTE" "$(mcp "USE performance_schema; WITH a AS (WITH threads AS (SELECT 1) SELECT 1) SELECT PROCESSLIST_INFO FROM threads")" "mcp.deny_system_schemas"
 denied "mcp: the same in a later CTE of the list" "$(mcp "USE performance_schema; WITH a AS (SELECT 1), b AS (WITH threads AS (SELECT 1) SELECT 1) SELECT PROCESSLIST_INFO FROM threads")" "mcp.deny_system_schemas"
 expect "mcp: USE leaves performance_schema again" "$(mcp "USE performance_schema; USE d1; SELECT 1")" "^1$"
-expect "mcp: connecting with performance_schema as the default schema, then USE" "$(docker exec -i "$CNAME" mysql --default-character-set=utf8mb4 -h127.0.0.1 -umcp -p"$MCP_PASS" -N --batch -D performance_schema -e "USE d1; SELECT 1" 2>&1 | grep -v "Using a password")" "^1$"
+expect "mcp: connecting with performance_schema as the default schema, then USE" "$(cmysql --default-character-set=utf8mb4 -h127.0.0.1 -umcp -p"$MCP_PASS" -N --batch -D performance_schema -e "USE d1; SELECT 1" 2>&1 | grep -v "Using a password")" "^1$"
 expect "mcp: an allow-listed table by its qualified name" "$(mcp "USE d1; SELECT COUNT(*) > 0 FROM performance_schema.global_status g WHERE g.VARIABLE_NAME = 'Uptime'")" "^1$"
 expect "mcp: a WITH nested in a CTE body, elsewhere" "$(mcp "USE d1; WITH a AS (WITH b AS (SELECT 1 AS n) SELECT n FROM b) SELECT n FROM a")" "^1$"
 denied "mcp: SHOW COLUMNS with performance_schema as the schema operand" "$(mcp "USE d1; SHOW COLUMNS FROM threads FROM performance_schema")" "mcp.deny_system_schemas"
@@ -256,8 +263,8 @@ denied "mcp: a qualified PFS table that only the NO_BACKSLASH_ESCAPES reading se
 # schema before it raises the statement's event, so the current-schema rule refuses it.
 denied "mcp: EXPLAIN FOR SCHEMA performance_schema" "$(mcp "USE d1; EXPLAIN FOR SCHEMA performance_schema SELECT * FROM threads")" "mcp.deny_system_schemas"
 # Statements above the scan's size cap (1 MiB) are refused while a text check is in effect.
-expect "mcp: a statement just under the size cap runs" "$( { printf 'SELECT 1 /*'; head -c 1048000 /dev/zero | tr '\0' 'x'; printf '*/;\n'; } | docker exec -i "$CNAME" mysql --default-character-set=utf8mb4 --max-allowed-packet=16M -h127.0.0.1 -umcp -p"$MCP_PASS" -N --batch 2>&1 | grep -v "Using a password")" "^1$"
-denied "mcp: a statement over the size cap is refused" "$( { printf 'SELECT 1 /*'; head -c 1100000 /dev/zero | tr '\0' 'x'; printf '*/;\n'; } | docker exec -i "$CNAME" mysql --default-character-set=utf8mb4 --max-allowed-packet=16M -h127.0.0.1 -umcp -p"$MCP_PASS" -N --batch 2>&1 | grep -v "Using a password" | cut -c1-300)" "mcp.read_only"
+expect "mcp: a statement just under the size cap runs" "$( { printf 'SELECT 1 /*'; head -c 1048000 /dev/zero | tr '\0' 'x'; printf '*/;\n'; } | cmysql --default-character-set=utf8mb4 --max-allowed-packet=16M -h127.0.0.1 -umcp -p"$MCP_PASS" -N --batch 2>&1 | grep -v "Using a password")" "^1$"
+denied "mcp: a statement over the size cap is refused" "$( { printf 'SELECT 1 /*'; head -c 1100000 /dev/zero | tr '\0' 'x'; printf '*/;\n'; } | cmysql --default-character-set=utf8mb4 --max-allowed-packet=16M -h127.0.0.1 -umcp -p"$MCP_PASS" -N --batch 2>&1 | grep -v "Using a password" | cut -c1-300)" "mcp.read_only"
 denied "mcp: unqualified history after USE performance_schema" "$(mcp "USE performance_schema; SELECT SQL_TEXT FROM events_statements_current")" "mcp.deny_system_schemas"
 denied "mcp: ANSI-quoted Performance Schema history" "$(mcp "SET SESSION sql_mode='ANSI_QUOTES'; SELECT \"SQL_TEXT\" FROM \"performance_schema\".\"events_statements_current\"")" "mcp.deny_system_schemas"
 expect "mcp: Performance Schema status remains readable" "$(mcp "SELECT VARIABLE_NAME FROM performance_schema.global_status WHERE VARIABLE_NAME='Uptime'")" "^Uptime$"
@@ -372,7 +379,7 @@ expect "mcp: a utf8mb4-only session keeps non-ASCII prepared text and parameter 
 # client is still refused, at the statements that show its charset.
 expect "mcp: PREPARE and EXECUTE with a non-ASCII statement name (utf8mb4)" "$(mcpu "PREPARE caf$u_e FROM 'SELECT 41 + 1'; EXECUTE caf$u_e")" "^42$"
 # (0xE9 is that name in latin1; on stdin, as docker exec replaces a lone high byte in an argument.)
-denied "mcp: a latin1 client's PREPARE and EXECUTE of such a name is refused" "$(printf 'SET NAMES latin1; PREPARE caf\351 FROM \047SELECT 41 + 1\047; EXECUTE caf\351;\n' | docker exec -i "$CNAME" mysql --default-character-set=utf8mb4 -h127.0.0.1 -umcp -p${MCP_PASS} -N --batch 2>&1 | grep -a -v "Using a password")" "mcp.read_only"
+denied "mcp: a latin1 client's PREPARE and EXECUTE of such a name is refused" "$(printf 'SET NAMES latin1; PREPARE caf\351 FROM \047SELECT 41 + 1\047; EXECUTE caf\351;\n' | cmysql --default-character-set=utf8mb4 -h127.0.0.1 -umcp -p${MCP_PASS} -N --batch 2>&1 | grep -a -v "Using a password")" "mcp.read_only"
 denied "mcp: after another charset, a non-ASCII statement name is refused at PREPARE" "$(mcpu "SET NAMES gbk; SET NAMES utf8mb4; PREPARE caf$u_e FROM 'SELECT 41 + 1'")" "mcp.read_only"
 # The binary protocol: COM_STMT_PREPARE raises no statement event at all, COM_STMT_EXECUTE one
 # with the stored text. The mysql client cannot send them, so Python's connector does.
@@ -548,11 +555,11 @@ CREATE SQL SECURITY DEFINER VIEW d1.v_sys AS SELECT user FROM mysql.user;
 CREATE SQL SECURITY DEFINER VIEW d2.v_d1 AS SELECT i FROM d1.t;
 INSERT INTO d2.t VALUES (42);")
 out="$out$(printf 'DELIMITER $$\nCREATE FUNCTION d1.f_read_d2() RETURNS INT READS SQL DATA SQL SECURITY DEFINER BEGIN RETURN (SELECT MAX(i) FROM d2.t); END$$\n' |
-	docker exec -i "$CNAME" mysql -h127.0.0.1 -uroot -ptestpass 2>&1 | grep -v "Using a password")"
+	cmysql -h127.0.0.1 -uroot -ptestpass 2>&1 | grep -v "Using a password")"
 out="$out$(sql "CREATE SQL SECURITY DEFINER VIEW d1.v_f AS SELECT d1.f_read_d2() AS x")"
 expect "view fixtures" "$out" "^$"
 # packet SQL: run SQL as one COM_QUERY packet (a multi-statement packet if it has several).
-packet() { printf 'DELIMITER ~~\n%s~~\n' "$1" | docker exec -i "$CNAME" mysql --default-character-set=utf8mb4 -h127.0.0.1 -umcp -p${MCP_PASS} -N --batch 2>&1 | grep -v "Using a password"; }
+packet() { printf 'DELIMITER ~~\n%s~~\n' "$1" | cmysql --default-character-set=utf8mb4 -h127.0.0.1 -umcp -p${MCP_PASS} -N --batch 2>&1 | grep -v "Using a password"; }
 denied "view in d1 over mysql.user (deny_system_schemas)" "$(mcp "SELECT COUNT(*) FROM d1.v_sys")" "mcp.deny_system_schemas"
 sql "SET GLOBAL mcp.allowed_schemas = 'd1'" >/dev/null
 denied "view in an allowed schema over another schema" "$(mcp "SELECT * FROM d1.v_d2")" "mcp.allowed_schemas"
@@ -658,7 +665,7 @@ expect "mcp: non-ASCII values and quoted user variables are not refused by the f
 # refusal echoes it, 0xA0 included, so the output is read with grep -a.
 tf_ro=$(sql "SELECT @@GLOBAL.mcp.read_only"); tf_ds=$(sql "SELECT @@GLOBAL.mcp.deny_system_schemas")
 sql "SET GLOBAL mcp.read_only = OFF; SET GLOBAL mcp.deny_system_schemas = OFF" >/dev/null
-denied "mcp: latin1 0xA0 cannot hide SET max_execution_time from the floor (read_only, deny_system_schemas off)" "$(printf 'SET NAMES latin1; SET max_execution_time\240=0;\n' | docker exec -i "$CNAME" mysql --default-character-set=utf8mb4 -h127.0.0.1 -umcp -p${MCP_PASS} -N --batch 2>&1 | grep -a -v "Using a password")" "mcp.max_execution_time_ms"
+denied "mcp: latin1 0xA0 cannot hide SET max_execution_time from the floor (read_only, deny_system_schemas off)" "$(printf 'SET NAMES latin1; SET max_execution_time\240=0;\n' | cmysql --default-character-set=utf8mb4 -h127.0.0.1 -umcp -p${MCP_PASS} -N --batch 2>&1 | grep -a -v "Using a password")" "mcp.max_execution_time_ms"
 denied "mcp: pure-ASCII client statements under latin1 are refused too (utf8mb4 only)" "$(mcp "SET NAMES latin1; SELECT @@max_execution_time")" "mcp.max_execution_time_ms"
 expect "mcp: SET NAMES utf8mb4 recovers from latin1 with only the floor on" "$(mcp "SET NAMES latin1; SET NAMES utf8mb4; SELECT @@max_execution_time")" "^1000$"
 sql "SET GLOBAL mcp.read_only = $tf_ro; SET GLOBAL mcp.deny_system_schemas = $tf_ds" >/dev/null
@@ -709,7 +716,7 @@ f1_out=$(mktemp)
 	printf 'SELECT CONNECTION_ID();\n'
 	yes 'SELECT SLEEP(0.4);' | head -15
 	printf "SELECT 'phase2_done';\n"
-} | docker exec -i "$CNAME" mysql --default-character-set=utf8mb4 -h127.0.0.1 -umcp -p${MCP_PASS} -N --batch --force >"$f1_out" 2>&1
+} | cmysql --default-character-set=utf8mb4 -h127.0.0.1 -umcp -p${MCP_PASS} -N --batch --force >"$f1_out" 2>&1
 # The client's "Using a password" warning rides stderr into the file: filter it before
 # extracting, or it would be mistaken for the first result row.
 phase1_cid=$(grep -v 'Using a password' "$f1_out" | sed -n '1p')
@@ -735,7 +742,7 @@ rm -f "$f1_out"
 # or double-removed ticket breaks the last two steps; the inner end of the prepared
 # statement must not unregister the outer EXECUTE's deadline while it runs.
 start=$(date +%s)
-ordered=$(docker exec -i "$CNAME" mysql --default-character-set=utf8mb4 -h127.0.0.1 -umcp -p${MCP_PASS} -N --batch --force -e "PREPARE s FROM 'SELECT SLEEP(2)'; EXECUTE s; DEALLOCATE PREPARE s; SELECT SLEEP(3); SELECT 'done'" 2>&1 | grep -v "Using a password")
+ordered=$(cmysql --default-character-set=utf8mb4 -h127.0.0.1 -umcp -p${MCP_PASS} -N --batch --force -e "PREPARE s FROM 'SELECT SLEEP(2)'; EXECUTE s; DEALLOCATE PREPARE s; SELECT SLEEP(3); SELECT 'done'" 2>&1 | grep -v "Using a password")
 took=$(($(date +%s) - start))
 # An interrupted SLEEP can return the row 1 instead of an error; count either.
 kills=$(printf '%s\n' "$ordered" | grep -Ec 'ERROR (1317|3024)|^1$')
@@ -754,7 +761,7 @@ fi
 # pack's procedures are: inside a DEFINER procedure the session runs as the definer and
 # the server refuses the MCP account's KILL (error 1095).
 out=$(printf 'DELIMITER $$\nCREATE PROCEDURE mysql_mcp.zz_guard_test_slow() SQL SECURITY INVOKER BEGIN PREPARE zz_s FROM \047SELECT COUNT(*) INTO @zz_n FROM d1.t WHERE SLEEP(0.8) = 0\047; EXECUTE zz_s; EXECUTE zz_s; EXECUTE zz_s; EXECUTE zz_s; EXECUTE zz_s; DEALLOCATE PREPARE zz_s; END$$\n' |
-	docker exec -i "$CNAME" mysql -h127.0.0.1 -uroot -ptestpass 2>&1 | grep -v "Using a password")
+	cmysql -h127.0.0.1 -uroot -ptestpass 2>&1 | grep -v "Using a password")
 expect "nested EXECUTE fixture" "$out" "^$"
 start=$(date +%s)
 nested_out=$(mcp "CALL mysql_mcp.zz_guard_test_slow()")
@@ -770,11 +777,11 @@ sql "DROP PROCEDURE mysql_mcp.zz_guard_test_slow" >/dev/null
 # whose EXECUTE is the one that is run twice (Com_stmt_reprepare counts it).
 out=$(sql "CREATE TABLE d1.rp (i INT)")
 out="$out$(printf 'DELIMITER $$\nCREATE PROCEDURE mysql_mcp.zz_guard_test_rerun() SQL SECURITY INVOKER BEGIN EXECUTE zz_rp; SELECT COUNT(*) INTO @zz_n FROM d1.t WHERE SLEEP(6) = 0; END$$\n' |
-	docker exec -i "$CNAME" mysql -h127.0.0.1 -uroot -ptestpass 2>&1 | grep -v "Using a password")"
+	cmysql -h127.0.0.1 -uroot -ptestpass 2>&1 | grep -v "Using a password")"
 expect "re-executed EXECUTE fixture" "$out" "^$"
 rr_dir=$(mktemp -d)
 mkfifo "$rr_dir/in"
-docker exec -i "$CNAME" mysql --default-character-set=utf8mb4 -h127.0.0.1 -umcp -p${MCP_PASS} -N --batch --force --unbuffered <"$rr_dir/in" >"$rr_dir/out" 2>&1 &
+cmysql --default-character-set=utf8mb4 -h127.0.0.1 -umcp -p${MCP_PASS} -N --batch --force --unbuffered <"$rr_dir/in" >"$rr_dir/out" 2>&1 &
 rr=$!
 exec 4>"$rr_dir/in"
 printf "PREPARE zz_rp FROM 'SELECT COUNT(*) INTO @zz_m FROM d1.rp';\nEXECUTE zz_rp;\nSELECT 'prepared';\n" >&4
@@ -807,7 +814,7 @@ sql "DROP PROCEDURE mysql_mcp.zz_guard_test_rerun; DROP TABLE d1.rp" >/dev/null
 if has_test_hook test_drop_statement_end; then
 	orph_dir=$(mktemp -d)
 	mkfifo "$orph_dir/in"
-	docker exec -i "$CNAME" mysql --default-character-set=utf8mb4 -h127.0.0.1 -umcp -p${MCP_PASS} -N --batch --force --unbuffered <"$orph_dir/in" >"$orph_dir/out" 2>&1 &
+	cmysql --default-character-set=utf8mb4 -h127.0.0.1 -umcp -p${MCP_PASS} -N --batch --force --unbuffered <"$orph_dir/in" >"$orph_dir/out" 2>&1 &
 	orph=$!
 	exec 4>"$orph_dir/in"
 	sql "SET GLOBAL mcp.test_drop_statement_end = ON" >/dev/null
@@ -849,7 +856,7 @@ if has_test_hook test_drop_statement_end; then
 	kills() { sql "SHOW GLOBAL STATUS LIKE 'mcp.watchdog_kills'" | cut -f2; }
 	idle_dir=$(mktemp -d)
 	mkfifo "$idle_dir/in"
-	docker exec -i "$CNAME" mysql --default-character-set=utf8mb4 -h127.0.0.1 -umcp -p${MCP_PASS} -N --batch --force --unbuffered <"$idle_dir/in" >"$idle_dir/out" 2>&1 &
+	cmysql --default-character-set=utf8mb4 -h127.0.0.1 -umcp -p${MCP_PASS} -N --batch --force --unbuffered <"$idle_dir/in" >"$idle_dir/out" 2>&1 &
 	idle=$!
 	exec 4>"$idle_dir/in"
 	sql "SET GLOBAL mcp.test_drop_statement_end = ON" >/dev/null
@@ -892,7 +899,7 @@ if has_test_hook test_drop_statement_end; then
 	kills() { sql "SHOW GLOBAL STATUS LIKE 'mcp.watchdog_kills'" | cut -f2; }
 	exe_dir=$(mktemp -d)
 	mkfifo "$exe_dir/in"
-	docker exec -i "$CNAME" mysql --default-character-set=utf8mb4 -h127.0.0.1 -umcp -p${MCP_PASS} -N --batch --force --unbuffered <"$exe_dir/in" >"$exe_dir/out" 2>&1 &
+	cmysql --default-character-set=utf8mb4 -h127.0.0.1 -umcp -p${MCP_PASS} -N --batch --force --unbuffered <"$exe_dir/in" >"$exe_dir/out" 2>&1 &
 	exe=$!
 	exec 4>"$exe_dir/in"
 	sql "SET GLOBAL mcp.test_drop_statement_end = ON" >/dev/null
@@ -1042,7 +1049,7 @@ if has_test_hook test_slow_rekill_ms && has_test_hook test_drop_statement_end; t
 	kills() { sql "SHOW GLOBAL STATUS LIKE 'mcp.watchdog_kills'" | cut -f2; }
 	px_dir=$(mktemp -d)
 	mkfifo "$px_dir/in"
-	docker exec -i "$CNAME" mysql --default-character-set=utf8mb4 -h127.0.0.1 -usproxy -psproxypass1 -N --batch --force --unbuffered <"$px_dir/in" >"$px_dir/out" 2>&1 &
+	cmysql --default-character-set=utf8mb4 -h127.0.0.1 -usproxy -psproxypass1 -N --batch --force --unbuffered <"$px_dir/in" >"$px_dir/out" 2>&1 &
 	px=$!
 	exec 4>"$px_dir/in"
 	sql "SET GLOBAL mcp.test_slow_rekill_ms = 20000; SET GLOBAL mcp.test_drop_statement_end = ON" >/dev/null
@@ -1096,7 +1103,7 @@ sqllocal "DROP FUNCTION d1.f_nap" >/dev/null
 if has_test_hook test_slow_rekill_ms; then
 	kills() { sql "SHOW GLOBAL STATUS LIKE 'mcp.watchdog_kills'" | cut -f2; }
 	out=$(printf 'DELIMITER $$\nCREATE PROCEDURE mysql_mcp.zz_guard_test_naps() SQL SECURITY INVOKER BEGIN DO SLEEP(8); DO SLEEP(8); DO SLEEP(8); DO SLEEP(8); SET @zz_naps = 4; END$$\n' |
-		docker exec -i "$CNAME" mysql -h127.0.0.1 -uroot -ptestpass 2>&1 | grep -v "Using a password")
+		cmysql -h127.0.0.1 -uroot -ptestpass 2>&1 | grep -v "Using a password")
 	expect "slowed kills fixture" "$out" "^$"
 	sql "SET GLOBAL mcp.test_slow_rekill_ms = 2000" >/dev/null
 	slowed_before=$(docker logs "$CNAME" 2>&1 | grep -c 'mcp_guard: watchdog.*still registered after 2 KILL QUERY statements; from now on one is sent every 2 s$')
@@ -1199,7 +1206,7 @@ fi
 #    sent at 7 s are refused because the KILL has not returned.
 if has_test_hook test_late_kill_ms; then
 	# mcpf SQL: statements from stdin, going on after an error.
-	mcpf() { printf '%s\n' "$1" | docker exec -i "$CNAME" mysql --default-character-set=utf8mb4 -h127.0.0.1 -umcp -p${MCP_PASS} -N --batch --force 2>&1 | grep -v "Using a password"; }
+	mcpf() { printf '%s\n' "$1" | cmysql --default-character-set=utf8mb4 -h127.0.0.1 -umcp -p${MCP_PASS} -N --batch --force 2>&1 | grep -v "Using a password"; }
 	late_logged() { docker logs "$CNAME" 2>&1 | grep -c 'mcp_guard: watchdog: .*the KILL QUERY of a statement that has ended did not return in time'; }
 	late_refused() { printf '%s\n' "$1" | grep -c 'ERROR 1290 .*mcp\.max_execution_time_ms'; }
 	sql "SET GLOBAL mcp.max_execution_time_ms = 1000; SET GLOBAL mcp.test_late_kill_ms = 8000" >/dev/null
@@ -1329,7 +1336,7 @@ sql "SET GLOBAL mcp.log_denials = ON" >/dev/null
 # --- performance_schema.mcp_tool_calls -------------------------------------------------------------
 # Statements labeled by mysql-mcp-server (/* mcp:tool=... req=... */) are grouped per tool call.
 # --comments: older clients strip comments by default.
-mcpc() { docker exec -i "$CNAME" mysql --default-character-set=utf8mb4 -h127.0.0.1 -umcp -p${MCP_PASS} -N --batch --comments -e "$1" 2>&1 | grep -v "Using a password"; }
+mcpc() { cmysql --default-character-set=utf8mb4 -h127.0.0.1 -umcp -p${MCP_PASS} -N --batch --comments -e "$1" 2>&1 | grep -v "Using a password"; }
 calls() { sql "SELECT CONCAT_WS(',', TOOL, ACCOUNT, STATEMENTS, ERRORS, DENIED) FROM performance_schema.mcp_tool_calls WHERE REQUEST_ID = '$1'"; }
 expect "mcp.tool_calls_history_size default" "$(sql "SELECT @@mcp.tool_calls_history_size")" "^1000$"
 expect "mcp_tool_calls empty before any labeled statement" "$(sql "SELECT COUNT(*) FROM performance_schema.mcp_tool_calls")" "^0$"
@@ -1342,7 +1349,7 @@ expect "a table-level refusal is counted" "$(calls t-3)" "^run_query,mcp@%,1,1,1
 mcpc "/* mcp:tool=run_query req=t-4 */ SELECT SLEEP(0.2)" >/dev/null
 expect "latency is measured" "$(sql "SELECT LATENCY_US >= 200000 AND LAST_SEEN >= FIRST_SEEN FROM performance_schema.mcp_tool_calls WHERE REQUEST_ID = 't-4'")" "^1$"
 mcpc "SELECT 1; /* not a label */ SELECT 2; /* mcp:tool=x */ SELECT 3" >/dev/null
-docker exec -i "$CNAME" mysql -h127.0.0.1 -uapp -papppass1 --comments -e "/* mcp:tool=list_tables req=t-app */ SELECT 1" >/dev/null 2>&1
+cmysql -h127.0.0.1 -uapp -papppass1 --comments -e "/* mcp:tool=list_tables req=t-app */ SELECT 1" >/dev/null 2>&1
 expect "unlabeled statements and other accounts add no rows" "$(sql "SELECT COUNT(*) FROM performance_schema.mcp_tool_calls")" "^4$"
 expect "rows read in order and by a self-join" "$(sql "SELECT GROUP_CONCAT(REQUEST_ID ORDER BY REQUEST_ID DESC), (SELECT COUNT(*) FROM performance_schema.mcp_tool_calls a JOIN performance_schema.mcp_tool_calls b USING (REQUEST_ID)) FROM performance_schema.mcp_tool_calls")" "^t-4,t-3,t-2,t-1	4$"
 expect "mcp_tool_calls is read-only" "$(sql "DELETE FROM performance_schema.mcp_tool_calls")" "ERROR"
@@ -1370,7 +1377,7 @@ expect "a labeled tool-pack CALL: its time is recorded at its end" "$(sql "SELEC
 # EXECUTE fixture above. zz_guard_test_tc(s, labeled): two EXECUTEs of s seconds each, the
 # prepared text labeled or not; zz_guard_test_tcw: an EXECUTE that is refused, and handled.
 out=$(printf 'DELIMITER $$\nCREATE PROCEDURE mysql_mcp.zz_guard_test_tc(IN s DOUBLE, IN labeled INT) SQL SECURITY INVOKER BEGIN SET @zz_q = CONCAT(IF(labeled, \047/* mcp:tool=inner req=x-8i */ \047, \047\047), \047SELECT COUNT(*) INTO @zz_n FROM (SELECT 1) AS zz_one WHERE SLEEP(\047, s, \047) = 0\047); PREPARE zz_s FROM @zz_q; EXECUTE zz_s; EXECUTE zz_s; DEALLOCATE PREPARE zz_s; END$$\nCREATE PROCEDURE mysql_mcp.zz_guard_test_tcw() SQL SECURITY INVOKER BEGIN DECLARE CONTINUE HANDLER FOR SQLEXCEPTION SET @zz_h = 1; PREPARE zz_s FROM \047INSERT INTO d1.t VALUES (7)\047; EXECUTE zz_s; DEALLOCATE PREPARE zz_s; END$$\n' |
-	docker exec -i "$CNAME" mysql -h127.0.0.1 -uroot -ptestpass 2>&1 | grep -v "Using a password")
+	cmysql -h127.0.0.1 -uroot -ptestpass 2>&1 | grep -v "Using a password")
 expect "tool-call CALL fixtures" "$out" "^$"
 mcpc "/* mcp:tool=tc req=x-7 */ CALL mysql_mcp.zz_guard_test_tc(0.15, 0); /* mcp:tool=tc req=x-7 */ SELECT 1" >/dev/null
 expect "a labeled CALL with EXECUTEs inside: one statement, its whole time" "$(callx x-7)" "^tc,2,0,0,1$"
@@ -1389,7 +1396,7 @@ sql "DROP PROCEDURE mysql_mcp.zz_guard_test_tc; DROP PROCEDURE mysql_mcp.zz_guar
 sql "CREATE TABLE d1.rp (i INT)" >/dev/null
 tc_dir=$(mktemp -d)
 mkfifo "$tc_dir/in"
-docker exec -i "$CNAME" mysql --default-character-set=utf8mb4 -h127.0.0.1 -umcp -p${MCP_PASS} -N --batch --force --unbuffered --comments <"$tc_dir/in" >"$tc_dir/out" 2>&1 &
+cmysql --default-character-set=utf8mb4 -h127.0.0.1 -umcp -p${MCP_PASS} -N --batch --force --unbuffered --comments <"$tc_dir/in" >"$tc_dir/out" 2>&1 &
 tc=$!
 exec 4>"$tc_dir/in"
 printf "PREPARE zz_rp FROM 'SELECT COUNT(*) INTO @zz_m FROM d1.rp WHERE SLEEP(0.3) = 0 OR i IS NULL';\nEXECUTE zz_rp;\nSELECT 'prepared';\n" >&4
@@ -1458,7 +1465,7 @@ expect "no enforcement after uninstall" "$(mcp "INSERT INTO d1.t VALUES (5); SEL
 # then sent over the same connection, through a FIFO.
 early_dir=$(mktemp -d)
 mkfifo "$early_dir/in"
-docker exec -i "$CNAME" mysql --default-character-set=utf8mb4 -h127.0.0.1 -umcp -p${MCP_PASS} -N <"$early_dir/in" >"$early_dir/out" 2>&1 &
+cmysql --default-character-set=utf8mb4 -h127.0.0.1 -umcp -p${MCP_PASS} -N <"$early_dir/in" >"$early_dir/out" 2>&1 &
 early=$!
 exec 3>"$early_dir/in"
 idle_mcp() { sql "SELECT COUNT(*) FROM performance_schema.processlist WHERE USER = 'mcp' AND COMMAND = 'Sleep'"; }
@@ -1514,7 +1521,7 @@ fu_enforcing() {
 # stays connected until fd 3 is closed. --force: a refused statement does not end it.
 fu_client() {
 	mkfifo "$1/in"
-	docker exec -i "$CNAME" mysql --default-character-set=utf8mb4 --unbuffered --force -h127.0.0.1 -u"${3:-root}" -p"${4:-testpass}" -N <"$1/in" >"$1/out" 2>&1 &
+	cmysql --default-character-set=utf8mb4 --unbuffered --force -h127.0.0.1 -u"${3:-root}" -p"${4:-testpass}" -N <"$1/in" >"$1/out" 2>&1 &
 	fu_pid=$!
 	exec 3>"$1/in"
 	printf '%s SELECT %s;\n' "$2" "'fu ready'" >&3
@@ -1536,7 +1543,7 @@ expect "refused uninstall: INSTALL COMPONENT does not bring it back (3529)" "$(s
 fu_mdir=$(mktemp -d)
 (
 	mkfifo "$fu_mdir/in"
-	docker exec -i "$CNAME" mysql --default-character-set=utf8mb4 --unbuffered --force -h127.0.0.1 -umcp -p"${MCP_PASS}" -N <"$fu_mdir/in" >"$fu_mdir/out" 2>&1 &
+	cmysql --default-character-set=utf8mb4 --unbuffered --force -h127.0.0.1 -umcp -p"${MCP_PASS}" -N <"$fu_mdir/in" >"$fu_mdir/out" 2>&1 &
 	exec 4>"$fu_mdir/in"
 	printf "INSERT INTO d1.t VALUES (8); SELECT 'm wrote';\n" >&4
 	for _ in $(seq 1 240); do [ -e "$fu_mdir/go" ] && break; sleep 0.25; done
@@ -1644,12 +1651,12 @@ sql "GRANT EVENT ON d1.* TO mcp@'%'; CREATE DEFINER=mcp@'%' EVENT d1.fd_ev ON SC
 for _ in $(seq 1 24); do [ "$(fu_logged 'Event Scheduler: \[mcp@%\]\[d1.fd_ev\].*mcp.read_only')" -gt 0 ] && break; sleep 0.25; done
 expect "a scheduled event whose definer is an MCP account is restricted" "$(sql "DROP EVENT d1.fd_ev; REVOKE EVENT ON d1.* FROM mcp@'%'; SELECT COUNT(*) FROM d1.t WHERE i = 4")$(fu_logged 'Event Scheduler: \[mcp@%\]\[d1.fd_ev\].*mcp.read_only' | sed 's/^[1-9][0-9]*$/ logged/')" "^0 logged$"
 printf 'DELIMITER $$\nCREATE DEFINER=root@`%%` PROCEDURE mysql_mcp.zz_guard_test_def() SQL SECURITY DEFINER BEGIN SELECT COUNT(*) INTO @zz_n FROM d1.t; DO SLEEP(3); SELECT COUNT(*) INTO @zz_n FROM d1.t; END$$\nCREATE DEFINER=mcp@`%%` PROCEDURE mysql_mcp.zz_guard_test_mdef() SQL SECURITY DEFINER BEGIN SELECT COUNT(*) INTO @zz_n FROM d1.t; DO SLEEP(3); INSERT INTO d1.t VALUES (3); END$$\n' |
-	docker exec -i "$CNAME" mysql -h127.0.0.1 -uroot -ptestpass >/dev/null 2>&1
+	cmysql -h127.0.0.1 -uroot -ptestpass >/dev/null 2>&1
 fd_dir=$(mktemp -d)
 # fd_session NAME USER PASSWORD: a session that runs what is written to $fd_dir/NAME.in.
 fd_session() {
 	mkfifo "$fd_dir/$1.in"
-	docker exec -i "$CNAME" mysql --default-character-set=utf8mb4 --unbuffered --force -h127.0.0.1 -u"$2" -p"$3" -N <"$fd_dir/$1.in" >"$fd_dir/$1.out" 2>&1 &
+	cmysql --default-character-set=utf8mb4 --unbuffered --force -h127.0.0.1 -u"$2" -p"$3" -N <"$fd_dir/$1.in" >"$fd_dir/$1.out" 2>&1 &
 }
 fd_wait() { for _ in $(seq 1 60); do grep -q "$2" "$fd_dir/$1.out" 2>/dev/null && return 0; sleep 0.25; done; return 1; }
 fd_out() { grep -v 'Using a password' "$fd_dir/$1.out" | tr '\n' ' '; }
