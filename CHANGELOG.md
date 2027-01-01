@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- **Tests: `scripts/test-mcp-guard.sh` reads a session's output in the order the client wrote it.** `docker exec` carries a command's stdout and stderr as separate streams and copies each on its own, so joined afterwards (`2>&1` on the host) an error and the result printed right after it could arrive in either order. The check "re-attached: an MCP session keeps its character-set history" failed that way once in CI on 26.10.0 (`s ready s done ERROR 1290` where the refusal comes before `s done`). The guard had refused the statement; only the test read it wrong. The suite's `mysql` sessions now join the two streams inside the container (`cmysql`). Test-only: no component changes.
+
 ## [1.1.0] - 2027-01-01
 
 Security hardening of `component_mcp_guard` and `component_mcp` from an external audit by David Busby ([#19](https://github.com/askdba/mysql-mcp-components/pull/19)), with a [security policy](SECURITY.md), and the fixes that its review led to ([#22](https://github.com/askdba/mysql-mcp-components/issues/22) to [#29](https://github.com/askdba/mysql-mcp-components/issues/29)). It is a minor release, not a patch, because with default settings the guard now refuses statements that 1.0.0 ran: read **Upgrading from 1.0.0** before replacing the components. Details of every rule are in [docs/MCP_COMPONENTS.md](docs/MCP_COMPONENTS.md).
