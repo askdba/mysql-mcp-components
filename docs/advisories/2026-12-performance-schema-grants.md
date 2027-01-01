@@ -3,7 +3,7 @@
 - **Published:** 2026-12-22. **Updated:** 2026-12-30 (the same data is readable through `sys` views; see [Through `sys`](#through-sys)).
 - **Affects:** `component_mcp_guard` 1.0.0 and the 1.0.0 release candidates, including the `ghcr.io/askdba/mysql-mcp` images, when an MCP account can read `performance_schema` through a grant (direct, global or through a role).
 - **Severity:** medium (information disclosure). Default deployments, whose MCP accounts hold no `performance_schema` grant, are not affected.
-- **Fix:** a configuration change (below). No component change is needed for it; hardening in the guard ([#19](https://github.com/askdba/mysql-mcp-components/pull/19)) is merged on `main` and is not in a release yet.
+- **Fix:** a configuration change (below). No component change is needed for it. From 1.1.0 the guard also refuses direct reads of these tables, and of `sys`, by default ([#19](https://github.com/askdba/mysql-mcp-components/pull/19)); a view over them is still governed by grants alone, so the configuration change stays necessary.
 
 ## Summary
 

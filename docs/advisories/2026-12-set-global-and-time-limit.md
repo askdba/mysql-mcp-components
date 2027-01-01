@@ -5,7 +5,7 @@
   1. `SET GLOBAL` / `SET PERSIST` under `mcp.read_only`, when an MCP account holds `SYSTEM_VARIABLES_ADMIN` or `SUPER` (directly or through a role);
   2. `mcp.max_execution_time_ms`, when it is set (the default, 0, sets no limit).
 - **Severity:** 1 is medium for an account with that privilege, and does not affect default deployments, whose MCP accounts do not hold it. 2 is low (a `SELECT` runs past the limit; no data is exposed or changed).
-- **Fix:** 1 by a grant change (below). 2 has no configuration fix in 1.0.0. The guard's fixes for both ([#19](https://github.com/askdba/mysql-mcp-components/pull/19)) are merged on `main` and are not in a release yet.
+- **Fix:** 1 by a grant change (below). 2 has no configuration fix in 1.0.0. Both are fixed in the guard in 1.1.0 ([#19](https://github.com/askdba/mysql-mcp-components/pull/19)).
 
 ## Summary
 
@@ -42,7 +42,7 @@ Any client of an MCP account: mysql-mcp-server, a direct MySQL client that logs 
 ## Remediation
 
 - **1:** revoke the privilege from the account or from the role that carries it: `REVOKE SYSTEM_VARIABLES_ADMIN ON *.* FROM 'mcp'@'%';` (and `SUPER`, `PERSIST_RO_VARIABLES_ADMIN`). Then end the account's existing connections (`KILL CONNECTION`, or restart the client's connection pool), as after any change to its privileges. MCP accounts should be `SELECT`-only. If such an account was used by untrusted clients, compare the global variables and `performance_schema.persisted_variables` with what you expect.
-- **2:** in 1.0.0, treat `mcp.max_execution_time_ms` as a default that a client can lift, not as a bound. The time limits that do not depend on the session variable are not affected by these forms: mysql-mcp-server's `MYSQL_QUERY_TIMEOUT_SECONDS` and the endpoint's `mcp_http.query_timeout_seconds` (default 30). On 9.7 and 26.10 only the `SET_VAR` hint form works, one statement at a time. Upgrade when a release with the fix is published: it refuses these forms and every `SET` or `SET_VAR` of a variable whose name has a non-ASCII character while a limit is set.
+- **2:** in 1.0.0, treat `mcp.max_execution_time_ms` as a default that a client can lift, not as a bound. The time limits that do not depend on the session variable are not affected by these forms: mysql-mcp-server's `MYSQL_QUERY_TIMEOUT_SECONDS` and the endpoint's `mcp_http.query_timeout_seconds` (default 30). On 9.7 and 26.10 only the `SET_VAR` hint form works, one statement at a time. Upgrade to 1.1.0 or later: it refuses these forms and every `SET` or `SET_VAR` of a variable whose name has a non-ASCII character while a limit is set.
 
 ## Credit
 
