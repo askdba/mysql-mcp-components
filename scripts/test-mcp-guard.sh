@@ -45,6 +45,7 @@ cleanup() {
 	sql "SET GLOBAL mcp.test_late_kill_ms = 0" >/dev/null 2>&1
 	sql "SET GLOBAL mcp.test_slow_rekill_ms = 0" >/dev/null 2>&1
 	sql "SET GLOBAL mcp.test_fail_deinit = 0" >/dev/null 2>&1
+	sql "SET GLOBAL mcp.test_reattach_delay_ms = 0" >/dev/null 2>&1
 	if [ -n "${ASAN_LOG_DIR:-}" ]; then
 		mkdir -p "$ASAN_LOG_DIR"
 		for ac in "${CNAME_LCTN%-lctn}" "$CNAME_LCTN"; do
@@ -1483,15 +1484,17 @@ fi
 # --- an uninstall that fails -------------------------------------------------------------------
 # The server takes a component off its event channels as the first step of an UNINSTALL
 # COMPONENT and does not put it back when the unload then fails: the guard stays loaded,
-# with its variables, and is shown no statement. Nothing the guard does undoes that, so
-# what is checked is that the state can be told (status variable mcp.detached, the error
-# log) and that it ends as the docs say: UNINSTALL again until it succeeds, then INSTALL.
+# with its variables, and is shown no statement. What is checked is that the state can be
+# told (status variable mcp.detached, the error log) and that it ends as the docs say:
+# SELECT mcp_guard_reattach() puts the guard back to work wherever the failure left the
+# function, and UNINSTALL again until it succeeds, then INSTALL, does everywhere.
 # Two failures need no test hook:
 #  - the server refuses the unload (error 3540) while another session holds the guard's
 #    services, as every session does that has run a statement since the install: X;
 #  - the guard's deinit fails because performance_schema.mcp_tool_calls cannot be dropped
-#    while a session holds a metadata lock on it: A, which connects after the first
-#    failure and so holds none of the guard's services.
+#    while a session holds a metadata lock on it: A, which connects while the guard is
+#    detached and so holds none of its services.
+# Both leave the guard with all it enforces with.
 fu_detached() { sql "SELECT COUNT(*) FROM mysql.component WHERE component_urn = 'file://component_mcp_guard'; SHOW STATUS LIKE 'mcp.detached'" | tr '\n\t' '  '; }
 fu_logged() { docker logs "$CNAME" 2>&1 | grep -c -- "$1"; }
 # fu_enforcing LABEL: an MCP write is refused, mcp.statements_total advances, not detached.
@@ -1507,23 +1510,74 @@ fu_enforcing() {
 		bad "$1" "out='$(printf '%s' "$out" | head -c 120)' mcp.statements_total ${t0:-?} -> ${t1:-?}"
 	fi
 }
-# fu_client DIR SQL: a root session that runs SQL and then stays connected until fd 3 is closed.
+# fu_client DIR SQL [USER PASSWORD]: a session (root's by default) that runs SQL and then
+# stays connected until fd 3 is closed. --force: a refused statement does not end it.
 fu_client() {
 	mkfifo "$1/in"
-	docker exec -i "$CNAME" mysql --default-character-set=utf8mb4 --unbuffered -h127.0.0.1 -uroot -ptestpass -N <"$1/in" >"$1/out" 2>&1 &
+	docker exec -i "$CNAME" mysql --default-character-set=utf8mb4 --unbuffered --force -h127.0.0.1 -u"${3:-root}" -p"${4:-testpass}" -N <"$1/in" >"$1/out" 2>&1 &
 	fu_pid=$!
 	exec 3>"$1/in"
 	printf '%s SELECT %s;\n' "$2" "'fu ready'" >&3
 	for _ in $(seq 1 40); do grep -q 'fu ready' "$1/out" 2>/dev/null && return 0; sleep 0.25; done
 	return 1
 }
+fu_reattach() { sql "SELECT mcp_guard_reattach()"; }
+fu_reattached='mcp_guard: re-attached by root@% with mcp_guard_reattach()'
 fu_dir=$(mktemp -d)
 fu_client "$fu_dir" "" || bad "failed uninstall: idle session X" "did not get ready"
 fu_before=$(fu_logged 'mcp_guard: UNINSTALL COMPONENT: the server has taken the guard off its event channels')   # earlier uninstalls logged it too
+expect "mcp_guard_reattach() on a guard that is not detached does nothing and says so" "$(fu_reattach)$(fu_logged "$fu_reattached")" "^not detached: nothing done0$"
 expect "UNINSTALL COMPONENT is refused while another session holds the guard's services (3540)" "$(sql "UNINSTALL COMPONENT 'file://component_mcp_guard'")" "ERROR 3540 "
 expect "refused uninstall: the guard is still loaded and mcp.detached says it enforces nothing" "$(fu_detached)" "^1 mcp.detached ON $"
 expect "refused uninstall: the error log says so" "$(($(fu_logged 'mcp_guard: UNINSTALL COMPONENT: the server has taken the guard off its event channels') - fu_before))" "^1$"
 expect "refused uninstall: INSTALL COMPONENT does not bring it back (3529)" "$(sql "INSTALL COMPONENT 'file://component_mcp_guard'")" "ERROR 3529 "
+# Detached. M connects now, with an MCP account: the guard gets no connection event for it,
+# and nothing restricts it. It stays connected through the re-attach.
+fu_mdir=$(mktemp -d)
+(
+	mkfifo "$fu_mdir/in"
+	docker exec -i "$CNAME" mysql --default-character-set=utf8mb4 --unbuffered --force -h127.0.0.1 -umcp -p"${MCP_PASS}" -N <"$fu_mdir/in" >"$fu_mdir/out" 2>&1 &
+	exec 4>"$fu_mdir/in"
+	printf "INSERT INTO d1.t VALUES (8); SELECT 'm wrote';\n" >&4
+	for _ in $(seq 1 240); do [ -e "$fu_mdir/go" ] && break; sleep 0.25; done
+	printf "INSERT INTO d1.t VALUES (8); SELECT 'm wrote again';\n" >&4
+	exec 4>&-
+	wait
+) &
+fu_mpid=$!
+for _ in $(seq 1 40); do grep -q 'm wrote' "$fu_mdir/out" 2>/dev/null && break; sleep 0.25; done
+expect "detached: an MCP session that connects now is not restricted" "$(grep -v 'Using a password' "$fu_mdir/out" | tr '\n' ' ')" "^m wrote $"
+# Who may re-attach: MCP_ADMIN and what SET GLOBAL needs, checked by the function itself (a
+# detached guard is shown no SET either). An MCP account has no MCP_ADMIN by definition.
+sql "CREATE USER fu_sva@'%' IDENTIFIED BY 'fusvapass1'; GRANT SYSTEM_VARIABLES_ADMIN ON *.* TO fu_sva@'%';
+CREATE USER fu_adm@'%' IDENTIFIED BY 'fuadmpass1'; GRANT MCP_ADMIN ON *.* TO fu_adm@'%'" >/dev/null
+expect "detached: an MCP account cannot re-attach (1227)" "$(mcp "SELECT mcp_guard_reattach()")" "ERROR 1227 .*MCP_ADMIN"
+expect "detached: SYSTEM_VARIABLES_ADMIN without MCP_ADMIN cannot re-attach (1227)" "$(as fu_sva fusvapass1 "SELECT mcp_guard_reattach()")" "ERROR 1227 .*MCP_ADMIN"
+expect "detached: MCP_ADMIN without SYSTEM_VARIABLES_ADMIN cannot re-attach (1227)" "$(as fu_adm fuadmpass1 "SELECT mcp_guard_reattach()")" "ERROR 1227 .*SUPER or SYSTEM_VARIABLES_ADMIN"
+expect "detached: not in a SET, and not with an argument; none of these re-attached" "$(sql "SET @fu = mcp_guard_reattach()" | cut -c1-110)|$(sql "SELECT mcp_guard_reattach(1)" | cut -c1-20)|$(fu_detached)" "^ERROR 3200 .*call it in a SELECT statement of its own\|ERROR 1123 [^|]*\|1 mcp.detached ON $"
+# Nor through a stored function, in a SELECT or as the value of a SET of a component's
+# variable (the lock the function must stay away from). The server crashes when a
+# component asks for the statement type inside a stored function's RETURN, which an
+# earlier version of the function did.
+sql "CREATE FUNCTION d1.fu_wrap() RETURNS VARCHAR(255) NO SQL RETURN mcp_guard_reattach()" >/dev/null
+expect "detached: not through a stored function, in a SELECT or in a SET; the server is up and nothing re-attached" "$(sql "SELECT d1.fu_wrap()" | cut -c1-10)|$(sql "SET GLOBAL mcp.max_execution_time_ms = LENGTH(d1.fu_wrap())" | cut -c1-10)|$(sql "DO mcp_guard_reattach()" | cut -c1-10)|$(sql "SELECT @@global.mcp.max_execution_time_ms")|$(fu_detached)" "^ERROR 3200\|ERROR 3200\|ERROR 3200\|0\|1 mcp.detached ON $"
+sql "DROP FUNCTION d1.fu_wrap" >/dev/null
+sql "DROP USER fu_sva@'%', fu_adm@'%'" >/dev/null
+# The re-attach, with X still connected.
+expect "SELECT mcp_guard_reattach() re-attaches the guard" "$(fu_reattach)" "^re-attached$"
+fu_enforcing "re-attached: an MCP write is refused again, mcp.statements_total advances, mcp.detached is OFF"
+expect "re-attached: the error log says who did it" "$(fu_logged "$fu_reattached")" "^1$"
+: >"$fu_mdir/go"
+wait "$fu_mpid"
+denied "re-attached: the MCP session that connected while the guard was detached is restricted at its next statement" "$(grep -v 'Using a password' "$fu_mdir/out" | tr '\n' ' ')" "mcp.read_only"
+rm -rf "$fu_mdir"
+sql "SET GLOBAL mcp.max_execution_time_ms = 1000" >/dev/null
+start=$(date +%s); fu_killed=$(mcp "DO SLEEP(5)"); took=$(($(date +%s) - start))
+if [ "$took" -le 3 ] && { [ -z "$fu_killed" ] || printf '%s' "$fu_killed" | grep -Eq '^ERROR (1317|3024) '; }; then ok "re-attached: the watchdog kills again (${took}s)"; else bad "re-attached: the watchdog kills again" "took ${took}s out='$fu_killed'"; fi
+sql "SET GLOBAL mcp.max_execution_time_ms = 0" >/dev/null
+expect "re-attached: an MCP account cannot call the function (1227), and a second call does nothing" "$(mcp "SELECT mcp_guard_reattach()" | cut -c1-10)|$(fu_reattach)|$(fu_logged "$fu_reattached")" "^ERROR 1227\|not detached: nothing done\|1$"
+# A second refusal, then A's failure: two unload notifications for one re-attach.
+expect "re-attached: UNINSTALL COMPONENT is refused again while X is connected (3540)" "$(sql "UNINSTALL COMPONENT 'file://component_mcp_guard'")$(fu_detached)" "ERROR 3540 .*1 mcp.detached ON $"
 exec 3>&-
 wait "$fu_pid"
 rm -rf "$fu_dir"
@@ -1531,22 +1585,110 @@ fu_dir=$(mktemp -d)
 fu_client "$fu_dir" "BEGIN; SELECT COUNT(*) FROM performance_schema.mcp_tool_calls;" || bad "failed uninstall: session A with the metadata lock" "did not get ready"
 expect "UNINSTALL COMPONENT fails in the guard's deinit when mcp_tool_calls cannot be dropped (1205)" "$(sql "SET lock_wait_timeout = 1; UNINSTALL COMPONENT 'file://component_mcp_guard'")" "ERROR 1205 "
 expect "failed deinit: the guard is still loaded and mcp.detached says it enforces nothing" "$(fu_detached)" "^1 mcp.detached ON $"
-expect "failed deinit: the error log says what failed and what to do" "$(fu_logged 'mcp_guard: the unload failed: performance_schema.mcp_tool_calls could not be dropped. The guard stays loaded')" "^1$"
+expect "failed deinit: the error log says what failed and what to do" "$(fu_logged 'mcp_guard: the unload failed: performance_schema.mcp_tool_calls could not be dropped')" "^1$"
+# The server leaves the table half dropped (reading it fails with error 1146 until a drop
+# succeeds); nothing the guard enforces with is undone.
+expect "failed deinit (1205): variables and function are in place, mcp_tool_calls cannot be read, and the log names the function" "$(sql "SELECT COUNT(*) FROM performance_schema.global_variables WHERE VARIABLE_NAME IN ('mcp.enabled', 'mcp.read_only', 'mcp.allowed_schemas'); SELECT COUNT(*) FROM performance_schema.user_defined_functions WHERE UDF_NAME = 'mcp_guard_reattach'" | tr '\n' ' ')$(sql "SELECT COUNT(*) FROM performance_schema.mcp_tool_calls" | cut -c1-10)$(fu_logged 'could not be dropped (it cannot be read until the guard has been uninstalled and installed again). The guard stays loaded.*Run SELECT mcp_guard_reattach()')" "^3 1 ERROR 11461$"
+expect "failed deinit (1205): SELECT mcp_guard_reattach() re-attaches the guard, A still connected" "$(fu_reattach)" "^re-attached$"
+fu_enforcing "failed deinit (1205): the re-attached guard enforces"
 exec 3>&-
 wait "$fu_pid"
 rm -rf "$fu_dir"
-expect "failed deinit: UNINSTALL COMPONENT again goes through" "$(sql "UNINSTALL COMPONENT 'file://component_mcp_guard'")" "^$"
-expect "failed deinit: nothing of the guard is left after that" "$(sql "SELECT COUNT(*) FROM mysql.component WHERE component_urn = 'file://component_mcp_guard'; SHOW VARIABLES LIKE 'mcp.%'; SHOW STATUS LIKE 'mcp.%'" | tr '\n' ' ')" "^0 $"
-expect "failed deinit: INSTALL COMPONENT after that" "$(sql "INSTALL COMPONENT 'file://component_mcp_guard'")" "^$"
-fu_enforcing "failed deinit: the reinstalled guard enforces"
+expect "re-attached: UNINSTALL COMPONENT goes through with no session in its way" "$(sql "UNINSTALL COMPONENT 'file://component_mcp_guard'")" "^$"
+expect "re-attached, uninstalled: nothing of the guard is left" "$(sql "SELECT COUNT(*) FROM mysql.component WHERE component_urn = 'file://component_mcp_guard'; SELECT COUNT(*) FROM performance_schema.user_defined_functions WHERE UDF_NAME = 'mcp_guard_reattach'; SHOW VARIABLES LIKE 'mcp.%'; SHOW STATUS LIKE 'mcp.%'" | tr '\n' ' ')" "^0 0 $"
+expect "re-attached, uninstalled: INSTALL COMPONENT after that, and mcp_tool_calls can be read again" "$(sql "INSTALL COMPONENT 'file://component_mcp_guard'; SELECT COUNT(*) FROM performance_schema.mcp_tool_calls")" "^0$"
+fu_enforcing "re-attached, uninstalled: the reinstalled guard enforces"
+# While the guard was detached it saw no connection event, so a connection that changed
+# its account then (COM_CHANGE_USER, as a pool does) is still marked with what it was.
+# The re-attach makes every session's mark void: "pool" ran a statement as root (not an
+# MCP session; it also makes the UNINSTALL fail), becomes mcp while the guard is
+# detached, and is restricted at its first statement after the re-attach.
+fu_pool=$(docker run --rm -e MCP_TEST_PWD="$MCP_PASS" --network "container:$CNAME" python:3.12-slim sh -c "pip install -q --disable-pip-version-check --root-user-action=ignore mysql-connector-python==26.7.0 >/dev/null 2>&1 && python -c \"
+import os, mysql.connector
+def conn(): return mysql.connector.connect(host='127.0.0.1', user='root', password='testpass', use_pure=True, autocommit=True)
+def run(c, q):
+    cur = c.cursor()
+    try:
+        cur.execute(q)
+        rows = cur.fetchall() if cur.with_rows else []
+        v = rows[0][0] if rows else 'ok'
+        return v.decode() if isinstance(v, (bytes, bytearray)) else str(v)
+    except mysql.connector.Error as e:
+        return '%d%s' % (e.errno, ':mcp.read_only' if 'mcp.read_only' in e.msg else '')
+    finally:
+        cur.close()
+pool, adm = conn(), conn()
+out = [run(pool, 'SELECT 1')]
+out.append(run(adm, 'UNINSTALL COMPONENT \\\"file://component_mcp_guard\\\"'))
+pool.cmd_change_user('mcp', os.environ['MCP_TEST_PWD'])
+out.append(run(pool, 'INSERT INTO d1.t VALUES (8)'))
+out.append(run(adm, 'SELECT mcp_guard_reattach()'))
+out.append(run(pool, 'INSERT INTO d1.t VALUES (8)'))
+print(*out)
+\"" 2>&1 | tail -1)
+expect "re-attached: a connection that became an MCP account's while the guard was detached is restricted" "$fu_pool" "^1 3540 ok re-attached 1290:mcp.read_only$"
+sql "DELETE FROM d1.t WHERE i = 8" >/dev/null
+# Whose privileges classify a session. Inside a SQL SECURITY DEFINER routine the server
+# shows a component the definer's privileges, not the session's, and a re-attach comes
+# at any moment: classified from what is in effect at the next thing the guard saw, an
+# MCP session inside a routine of root's became "not MCP" for good, and root's session
+# inside a routine of an MCP account's was refused its statements. R (an MCP session
+# from before the detach), N (one that connects while the guard is detached) and A
+# (root's) are each inside such a routine, between two of its statements, when the
+# re-attach comes. S, an MCP session too, idles through it, with a statement it
+# prepared after running under latin1: its character-set history is part of what the
+# guard keeps of an MCP session, so the non-ASCII parameter is still refused.
+# A scheduled event has no connection and no command: its thread is classified at its
+# first statement, by the definer it runs as.
+sql "GRANT EVENT ON d1.* TO mcp@'%'; CREATE DEFINER=mcp@'%' EVENT d1.fd_ev ON SCHEDULE EVERY 1 SECOND DO INSERT INTO d1.t VALUES (4)" >/dev/null
+for _ in $(seq 1 24); do [ "$(fu_logged 'Event Scheduler: \[mcp@%\]\[d1.fd_ev\].*mcp.read_only')" -gt 0 ] && break; sleep 0.25; done
+expect "a scheduled event whose definer is an MCP account is restricted" "$(sql "DROP EVENT d1.fd_ev; REVOKE EVENT ON d1.* FROM mcp@'%'; SELECT COUNT(*) FROM d1.t WHERE i = 4")$(fu_logged 'Event Scheduler: \[mcp@%\]\[d1.fd_ev\].*mcp.read_only' | sed 's/^[1-9][0-9]*$/ logged/')" "^0 logged$"
+printf 'DELIMITER $$\nCREATE DEFINER=root@`%%` PROCEDURE mysql_mcp.zz_guard_test_def() SQL SECURITY DEFINER BEGIN SELECT COUNT(*) INTO @zz_n FROM d1.t; DO SLEEP(3); SELECT COUNT(*) INTO @zz_n FROM d1.t; END$$\nCREATE DEFINER=mcp@`%%` PROCEDURE mysql_mcp.zz_guard_test_mdef() SQL SECURITY DEFINER BEGIN SELECT COUNT(*) INTO @zz_n FROM d1.t; DO SLEEP(3); INSERT INTO d1.t VALUES (3); END$$\n' |
+	docker exec -i "$CNAME" mysql -h127.0.0.1 -uroot -ptestpass >/dev/null 2>&1
+fd_dir=$(mktemp -d)
+# fd_session NAME USER PASSWORD: a session that runs what is written to $fd_dir/NAME.in.
+fd_session() {
+	mkfifo "$fd_dir/$1.in"
+	docker exec -i "$CNAME" mysql --default-character-set=utf8mb4 --unbuffered --force -h127.0.0.1 -u"$2" -p"$3" -N <"$fd_dir/$1.in" >"$fd_dir/$1.out" 2>&1 &
+}
+fd_wait() { for _ in $(seq 1 60); do grep -q "$2" "$fd_dir/$1.out" 2>/dev/null && return 0; sleep 0.25; done; return 1; }
+fd_out() { grep -v 'Using a password' "$fd_dir/$1.out" | tr '\n' ' '; }
+fd_session r mcp "$MCP_PASS"; fd_pids=$!; exec 5>"$fd_dir/r.in"
+fd_session s mcp "$MCP_PASS"; fd_pids="$fd_pids $!"; exec 6>"$fd_dir/s.in"
+fd_session a root testpass; fd_pids="$fd_pids $!"; exec 7>"$fd_dir/a.in"
+printf "SELECT 'r ready';\n" >&5
+printf "SET NAMES latin1; SET NAMES utf8mb4; SET @v = '%s'; PREPARE s FROM 'SELECT CHAR_LENGTH(?)'; SELECT 's ready';\n" "$u_e" >&6
+printf "SELECT 'a ready';\n" >&7
+fd_wait r 'r ready'; fd_wait s 's ready'; fd_wait a 'a ready'
+fd_un=$(sql "UNINSTALL COMPONENT 'file://component_mcp_guard'" | cut -c1-10)   # 3540: detached
+fd_session n mcp "$MCP_PASS"; fd_pids="$fd_pids $!"; exec 8>"$fd_dir/n.in"
+printf "CALL mysql_mcp.zz_guard_test_def(); INSERT INTO d1.t VALUES (8); SELECT 'r done';\n" >&5
+printf "CALL mysql_mcp.zz_guard_test_def(); INSERT INTO d1.t VALUES (8); SELECT 'n done';\n" >&8
+printf "CALL mysql_mcp.zz_guard_test_mdef(); INSERT INTO d1.t VALUES (9); SELECT 'a done';\n" >&7
+fd_asleep() { sql "SELECT COUNT(*) FROM performance_schema.processlist WHERE STATE = 'User sleep'"; }
+for _ in $(seq 1 40); do [ "$(fd_asleep)" = 3 ] && break; sleep 0.1; done
+expect "detached, and re-attached while three sessions are inside SQL SECURITY DEFINER routines" "$fd_un|$(fd_asleep)|$(fu_reattach)" "^ERROR 3540\|3\|re-attached$"
+printf "EXECUTE s USING @v; SELECT 's done';\n" >&6
+exec 5>&- 6>&- 7>&- 8>&-
+# shellcheck disable=SC2086
+wait $fd_pids
+fd_refused='ERROR 1290 [^E]*mcp\.read_only[^E]*'
+expect "re-attached: an MCP session that was inside a routine of a definer that is not MCP is still restricted" "$(fd_out r)" "^r ready ${fd_refused}r done $"
+expect "re-attached: an MCP session that connected while detached and was inside such a routine is restricted at its next statement" "$(fd_out n)" "^${fd_refused}n done $"
+expect "re-attached: an administrator's session that was inside a routine whose definer is an MCP account is not restricted" "$(fd_out a)|$(sql "SELECT GROUP_CONCAT(i ORDER BY i) FROM d1.t WHERE i IN (3, 8, 9)")" "^a ready a done \|3,9$"
+expect "re-attached: an MCP session keeps its character-set history, and what it prepared before is still refused non-ASCII text" "$(fd_out s)" "^s ready ${fd_refused}s done $"
+rm -rf "$fd_dir"
+sql "DELETE FROM d1.t WHERE i IN (3, 8, 9); DROP PROCEDURE mysql_mcp.zz_guard_test_def; DROP PROCEDURE mysql_mcp.zz_guard_test_mdef" >/dev/null
 # The other steps of the deinit fail only when the server refuses an unregistration,
 # which it does not do on request: mcp.test_fail_deinit (guard test builds only) makes
-# the next deinit fail at one step, as if it had. 2: a system variable (nothing is undone
-# yet); 3: the session slot (variables and table are gone, the watchdog still runs); 4:
-# the status variables (everything else is gone). 1: the library cannot be pinned for a
-# watchdog thread that is inside a blocked kill (DO SLEEP(1.5) passes the 1 s floor, its
-# kill is held for 8 s, and the UNINSTALL comes while it is): the deinit gives up after
-# its 2 s wait with everything in place, and the repeated UNINSTALL finds the kill done.
+# the next deinit fail at one step, as if it had. 2: a system variable; 3: the session
+# slot (the variables are gone too, the watchdog still runs); 4: the status variables
+# (everything else is gone). After each of these the function and the table are gone,
+# so there is no re-attach: UNINSTALL COMPONENT again, then INSTALL COMPONENT. 1: the
+# library cannot be pinned for a watchdog thread that is inside a blocked kill (DO
+# SLEEP(1.5) passes the 1 s floor, its kill is held for 8 s, and the UNINSTALL comes
+# while it is): the deinit gives up after its 2 s wait with everything in place, so the
+# guard can be re-attached, and the UNINSTALL after that finds the kill done.
 if has_test_hook test_fail_deinit; then
 	for fu_step in 2 3 4 1; do
 		case $fu_step in
@@ -1565,13 +1707,41 @@ if has_test_hook test_fail_deinit; then
 		expect "deinit fails at step $fu_step: still loaded, mcp.detached is ON and the error log says what failed" "$(fu_detached)log+$((fu_after - fu_before))" "^1 mcp.detached ON log\+1$"
 		if [ "$fu_step" = 1 ]; then
 			sql "SET GLOBAL mcp.test_kill_delay_ms = 0" >/dev/null
+			expect "deinit fails at step 1: SELECT mcp_guard_reattach() re-attaches the guard" "$(fu_reattach)" "^re-attached$"
+			fu_enforcing "deinit fails at step 1: the re-attached guard enforces"
 			sleep 7   # the blocked kill has returned
+		else
+			expect "deinit fails at step $fu_step: the function is gone with what was unloaded, and the log says to uninstall again" "$(sql "SELECT COUNT(*) FROM performance_schema.user_defined_functions WHERE UDF_NAME = 'mcp_guard_reattach'")$(sql "SELECT mcp_guard_reattach()" | cut -c1-10)$(fu_logged "the unload failed: $fu_what. The guard stays loaded.*Run SELECT mcp_guard_reattach()")" "^0ERROR 1(046|305)0$"
 		fi
 		expect "deinit fails at step $fu_step: UNINSTALL COMPONENT again, then INSTALL COMPONENT" "$(sql "UNINSTALL COMPONENT 'file://component_mcp_guard'; INSTALL COMPONENT 'file://component_mcp_guard'")" "^$"
 		fu_enforcing "deinit fails at step $fu_step: the reinstalled guard enforces"
 	done
 else
-	skip "forced deinit failures (16 checks)" "guard built without MCP_GUARD_TEST_HOOKS: mcp.test_fail_deinit does not exist"
+	skip "forced deinit failures (21 checks)" "guard built without MCP_GUARD_TEST_HOOKS: mcp.test_fail_deinit does not exist"
+fi
+# An UNINSTALL COMPONENT that comes into a re-attach. mcp.test_reattach_delay_ms (guard test
+# builds only) holds the function for 3 s once it has found the guard detached. The server
+# does not unregister a function that a statement is executing, so the deinit fails at its
+# first step, with nothing undone; the re-attach sees that an unload began under it and
+# reports mcp.detached still ON; the next one, with nothing in its way, re-attaches.
+if has_test_hook test_reattach_delay_ms; then
+	fu_dir=$(mktemp -d)
+	fu_client "$fu_dir" "" || bad "uninstall into a re-attach: idle session X" "did not get ready"
+	sql "UNINSTALL COMPONENT 'file://component_mcp_guard'" >/dev/null   # 3540: detached
+	exec 3>&-
+	wait "$fu_pid"
+	sql "SET GLOBAL mcp.test_reattach_delay_ms = 3000" >/dev/null
+	fu_reattach >"$fu_dir/reattach" 2>&1 &
+	fu_rpid=$!
+	for _ in $(seq 1 40); do [ "$(sql "SELECT COUNT(*) FROM performance_schema.processlist WHERE INFO = 'SELECT mcp_guard_reattach()'")" = 1 ] && break; sleep 0.1; done
+	expect "an UNINSTALL COMPONENT that comes into a re-attach fails in deinit (3538), the function being in use" "$(sql "UNINSTALL COMPONENT 'file://component_mcp_guard'" | cut -c1-10)$(fu_logged 'mcp_guard: the unload failed: the function mcp_guard_reattach() is in use (a statement that calls it is running). The guard stays loaded.*Run SELECT mcp_guard_reattach()')" "^ERROR 35381$"
+	wait "$fu_rpid"
+	expect "the re-attach it came into says so, and mcp.detached is still ON" "$(cat "$fu_dir/reattach")$(fu_detached)" "^ERROR 3200 .*an UNINSTALL COMPONENT of the guard began meanwhile; mcp.detached is still ON.*1 mcp.detached ON $"
+	rm -rf "$fu_dir"
+	expect "the next SELECT mcp_guard_reattach() re-attaches the guard" "$(sql "SET GLOBAL mcp.test_reattach_delay_ms = 0; SELECT mcp_guard_reattach()")" "^re-attached$"
+	fu_enforcing "after an UNINSTALL COMPONENT into a re-attach: the guard enforces"
+else
+	skip "an UNINSTALL COMPONENT that comes into a re-attach (4 checks)" "guard built without MCP_GUARD_TEST_HOOKS: mcp.test_reattach_delay_ms does not exist"
 fi
 
 # --- lower_case_table_names = 1: allowed_schemas compares case-insensitively ---------------------
