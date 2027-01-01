@@ -24,6 +24,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <system_error>
 #include <thread>
@@ -49,8 +50,9 @@ namespace mcp_guard {
 // whatever that connection runs when it arrives; if N has ended and N+1 has started,
 // N+1. The server protects a statement from a kill that arrives before it starts (the
 // flag is cleared after the statement end event, sql_parse.cc mysql_execute_command, and
-// at the start of the next command, dispatch_command), so the kill is harmless exactly
-// when it arrives no later than N's end event, which is where remove() is called from.
+// at the start of the next command, dispatch_command; a connection that waits for its
+// next command does not take the flag at all, THD::awake), so the kill is harmless when
+// it arrives no later than N's end event, which is where remove() is called from.
 //
 // Both hold with a gate around the one step that matters (KillGate): the kill function
 // calls admit() immediately before it sends the KILL, on a session that is already
@@ -61,46 +63,73 @@ namespace mcp_guard {
 //     remove() marks its ticket cancelled and returns at once; the kill is refused at
 //     the gate when it gets there and no KILL is sent.
 //   - A kill that has been admitted is executing its KILL statement, on an open session,
-//     with nothing left to acquire. remove() waits for it, so it arrives during N's end
-//     event, as before.
+//     with, ordinarily, nothing left to acquire. remove() waits for it, so it arrives
+//     during N's end event, as before.
 // That second wait is bounded all the same (Timing::land_wait): the server gives no
-// guarantee about what a statement in flight may wait for, and an unbounded wait here is
-// a server that hangs. If the bound expires, remove() returns false and the KILL for N
-// can still arrive later, on a later statement of the connection. The caller then
-// refuses that connection's statements until landing(ticket) is false, so the late KILL
-// meets a refusal, not a running statement. What is left: a KILL that arrives after the
-// server began a command and before the guard is asked about its statement (while the
-// statement is parsed) interrupts that statement, with the server's own "Query
-// execution was interrupted" error. It takes a KILL statement that executes for longer
+// guarantee about what a statement in flight may wait for (the registry again, for one:
+// a session's event caches are filled anew from it at the first event after a component
+// that listens to events was loaded or unloaded, reference_cache cache.cc), and an
+// unbounded wait here is a server that hangs. If the bound expires, remove() returns
+// false and the KILL for N can still arrive later, on a later statement of the
+// connection. The caller then refuses that connection's statements until
+// landing(ticket) is false, so the late KILL meets a refusal, not a running statement.
+// That leaves the KILL that arrives after the server last cleared the flag for a
+// statement (at the start of its command or, for a later statement of a multi-statement
+// packet, at the end of the one before) and before the guard is asked about that
+// statement, which is while it is parsed: it has returned by then, landing(ticket) is
+// false, and the server would interrupt the statement ("Query execution was
+// interrupted", 1317). Its flag is still on the session, though, and the caller reads
+// it: when landing(ticket) has become false and the flag is set, it refuses that one
+// statement too, before it runs. It takes a KILL statement that executes for longer
 // than land_wait and returns within that one window.
+// What is left is what the caller is not asked about. A command that raises no
+// statement event (COM_STMT_PREPARE) can be interrupted by a late KILL that arrives
+// during it. And in a multi-statement packet, a late KILL that arrives between a
+// statement's end and the server's look at the flag before the next one
+// (dispatch_command's loop) ends the packet there: the statements after it are not run.
 //
 // A ticket is not trusted to be removed. The server does not always report a statement's
 // end (none is raised when another audit consumer refuses the same start, nor on some
 // early returns), and the caller then drops the ticket only at the connection's next
 // statement: on a connection that sends none, the ticket stayed, and its connection was
 // sent a KILL QUERY every rekill interval for good (a kill session each time, and a KILL
-// that could meet the connection's next statement as it started). Two things end that:
+// that could meet the connection's next statement as it started). Two things bound that:
 //   - The kill function may report that the connection is not running a statement at
 //     all (kIdle): the statement the ticket is for has then ended, whatever was
 //     reported, and the ticket is dropped without a KILL.
-//   - A ticket is dropped after Timing::max_kills KILLs that reached the server (kSent),
-//     and the dropped hook is called for it, once. Only kSent counts: a KILL the server
-//     refused (kDenied) stopped nothing and is the case that has to be tried again for
-//     as long as the statement runs (a statement inside a SQL SECURITY DEFINER routine
-//     at each attempt so far), and a kill session that could not be made (kRetry) has
-//     not tried at all.
+//   - After Timing::max_kills KILLs that reached the server (kSent, and kDenied: the
+//     server refused it) a ticket gets its next ones at Timing::slow_rekill, and the
+//     slowed hook is called for it, once. A kill session that could not be made (kRetry)
+//     has not tried at all and does not count. The ticket is not dropped (it was, and a
+//     stored procedure whose statements each took one KILL and went on then ran
+//     unwatched, see Timing::max_kills): it stays until its statement's end is reported,
+//     its caller's next statement or disconnect, or kIdle, so what is left of the kills
+//     for good is one every slow_rekill at a connection whose statement has ended
+//     unreported and that cannot be seen to be idle (a proxy-authenticated session,
+//     whose KILL is refused as well).
+// The caller is not told when a ticket is dropped by the worker, and still holds its
+// number. That is harmless for remove(), but a caller that lets a later statement run
+// under a ticket it holds (the prepared statement of an EXECUTE runs under the EXECUTE's)
+// would let it run under one that is gone, with no deadline at all. A ticket dropped as
+// idle is therefore remembered until its remove(), and retired_idle() tells the caller:
+// the connection was seen to run nothing, so whatever the caller counted as open is over
+// and its next statement is a new one, to be registered. A ticket dropped as kPermanent
+// is not remembered: its statement may well be running still, and it is left without a
+// deadline on purpose, with everything it runs.
 class StatementWatchdog {
  public:
   using Clock = std::chrono::steady_clock;
 
   enum class KillResult {
-    kSent,       // the KILL reached the server (including "already finished"): re-kill later
+    kSent,       // the KILL reached the server: re-kill later
     kRetry,      // the kill session could not be made: try again at the short retry
     kDenied,     // the server refused this KILL (1095), which can be a passing state:
                  // keep the entry and try again at the re-kill interval
-    kPermanent,  // this entry can never kill (logged): drop it, stop retrying
+    kPermanent,  // this entry can never kill (logged), or its connection is gone: drop
+                 // it, stop retrying
     kIdle,       // the connection is running no statement: the ticket's statement has
-                 // ended without its end being reported. Drop the entry; no KILL was sent
+                 // ended without its end being reported. Drop the entry (and remember
+                 // it, see retired_idle()); no KILL was sent
     kCancelled   // the gate refused (the statement has ended, or the worker was
                  // abandoned): no KILL was sent
   };
@@ -113,7 +142,9 @@ class StatementWatchdog {
 
   struct Timing {
     std::chrono::milliseconds rekill{5000};  // between two KILLs of a statement still running
-    std::chrono::milliseconds retry{1000};   // after a kill session that could not be made
+    // After a kill session that could not be made, and after one that found the
+    // connection idle as its caller started a statement (see retired_idle()).
+    std::chrono::milliseconds retry{1000};
     // remove(): for an admitted KILL to return. A KILL statement takes well under a
     // millisecond; this is the bound on a server that is stuck, not a tuning value.
     std::chrono::milliseconds land_wait{5000};
@@ -122,15 +153,17 @@ class StatementWatchdog {
     std::chrono::milliseconds pause_wait{2000};
     // The destructor: for the worker to exit before the thread is given up.
     std::chrono::milliseconds exit_wait{1000};
-    // KILLs that reached the server (kSent) before a ticket is given up: 120, ten
-    // minutes of them at the rekill interval. The first KILL QUERY stops a statement
-    // that can be stopped at all; what is still registered after 120 is a statement
-    // that does not act on them, or a ticket whose statement is gone and whose
-    // connection could not be seen to be idle. The number is generous because giving
-    // up is final: a stored procedure whose statements each end quietly when killed
-    // (DO SLEEP) takes one KILL per statement and goes on, and past this number of
-    // them it runs unwatched.
+    // KILLs that reached the server (kSent, kDenied) before a ticket's next ones come at
+    // slow_rekill: 120, ten minutes of them at the rekill interval. The first KILL QUERY
+    // stops a statement that can be stopped at all; what is still registered after 120
+    // is a statement that does not act on them, one whose KILL the server refuses, a
+    // stored procedure whose statements each end quietly when killed (a bare SLEEP()
+    // takes one KILL per statement and the procedure goes on), or a ticket whose
+    // statement is gone and whose connection could not be seen to be idle. Only the
+    // last of these is a ticket for nothing, and it cannot be told from the others, so
+    // the ticket is kept and costs one kill session every slow_rekill.
     unsigned max_kills = 120;
+    std::chrono::milliseconds slow_rekill{60000};  // between two KILLs after max_kills
   };
 
  private:
@@ -140,7 +173,8 @@ class StatementWatchdog {
     bool busy = false;       // in the worker's current batch: only the worker erases it
     bool admitted = false;   // its KILL statement is executing (between admit and landed)
     bool cancelled = false;  // removed while busy: the worker erases it, and sends no KILL
-    unsigned kills = 0;      // KILLs that reached the server for it (kSent)
+    bool reused = false;     // its caller started a statement under it during this kill
+    unsigned kills = 0;      // KILLs that reached the server for it (kSent, kDenied)
   };
 
   struct Shared;
@@ -198,12 +232,14 @@ class StatementWatchdog {
 
   // Plain function pointers: thread_init and thread_end run on the worker around its
   // loop (either may be null); kill runs on the worker with no lock held, and so does
-  // dropped (may be null), which is told of a ticket given up after Timing::max_kills.
+  // slowed (may be null), which is told of a ticket that has had Timing::max_kills KILLs,
+  // with the two values that were in effect for it: how many KILLs that was, and the
+  // interval its next ones come at.
   struct Hooks {
     void (*thread_init)() = nullptr;
     void (*thread_end)() = nullptr;
     KillResult (*kill)(const Target &, KillGate &) = nullptr;
-    void (*dropped)(const Target &) = nullptr;
+    void (*slowed)(const Target &, unsigned kills, std::chrono::milliseconds interval) = nullptr;
   };
 
   explicit StatementWatchdog(Hooks hooks) : StatementWatchdog(hooks, Timing()) {}
@@ -249,6 +285,7 @@ class StatementWatchdog {
     // KILL QUERY every rekill interval for good. (An abandoned worker that is still in
     // its kill looks its entry up again when it returns, and finds none.)
     s_->entries.clear();
+    s_->idle.clear();
     try {
       worker_ = std::make_shared<Worker>();
       thread_ = std::thread(run, s_, worker_);
@@ -352,6 +389,7 @@ class StatementWatchdog {
   bool remove(uint64_t ticket) {
     if (ticket == 0) return true;
     std::unique_lock<std::mutex> lock(s_->mutex);
+    s_->idle.erase(ticket);
     auto it = s_->entries.find(ticket);
     if (it == s_->entries.end()) return true;
     if (it->second.admitted) {
@@ -373,6 +411,35 @@ class StatementWatchdog {
     return !it->second.admitted;
   }
 
+  // To be asked when the caller starts another statement while it holds a ticket (see
+  // the class comment). True: the ticket was dropped because its connection was seen to
+  // run no statement (kIdle); it stays true until remove(ticket). False for a ticket
+  // that is registered, and for one that left in any other way.
+  // The kill function looks at the connection before the worker acts on what it saw, so
+  // a statement can start in between, on a connection just seen idle: the worker would
+  // then drop the ticket under a statement the caller has just placed under it. Asking
+  // here is what tells the worker: a kIdle from a kill that was in flight during this
+  // call is not acted on, and the kill is tried again at the retry interval, when it
+  // finds the connection running the statement, or idle once more.
+  bool retired_idle(uint64_t ticket) {
+    if (ticket == 0) return false;
+    std::lock_guard<std::mutex> lock(s_->mutex);
+    if (s_->idle.count(ticket) != 0) return true;
+    auto it = s_->entries.find(ticket);
+    if (it != s_->entries.end() && it->second.busy) it->second.reused = true;
+    return false;
+  }
+
+#ifdef MCP_GUARD_TEST_HOOKS
+  // Test builds only: another Timing::max_kills and slow_rekill, for the kills that
+  // return from now on.
+  void test_set_slowdown(unsigned max_kills, std::chrono::milliseconds slow_rekill) {
+    std::lock_guard<std::mutex> lock(s_->mutex);
+    s_->timing.max_kills = max_kills;
+    s_->timing.slow_rekill = slow_rekill;
+  }
+#endif
+
   // True while the KILL of a ticket that remove() returned false for can still arrive.
   bool landing(uint64_t ticket) {
     if (ticket == 0) return false;
@@ -387,10 +454,13 @@ class StatementWatchdog {
   struct Shared {
     Shared(Hooks h, Timing t) : hooks(h), timing(t) {}
     const Hooks hooks;
-    const Timing timing;
+    Timing timing;  // guarded by mutex; changed only by test_set_slowdown()
     std::mutex mutex;
     std::condition_variable cv;
     std::map<uint64_t, Entry> entries;
+    // Tickets dropped as idle (kIdle) and not removed by their caller yet: at most one
+    // for each caller that holds a ticket. See retired_idle().
+    std::set<uint64_t> idle;
     uint64_t next = 1;
     bool paused = false;  // deinit asked the worker to start no kill
   };
@@ -435,33 +505,48 @@ class StatementWatchdog {
           continue;
         }
         const Target target = it->second.target;
+        it->second.reused = false;
         lock.unlock();
         KillGate gate(s.get(), w.get(), ticket);
         const KillResult r = s->hooks.kill(target, gate);
         lock.lock();
         it = s->entries.find(ticket);
-        bool gave_up = false;
+        bool slowed = false;
+        unsigned slowed_kills = 0;
+        std::chrono::milliseconds slowed_interval{0};
         if (it != s->entries.end()) {
           it->second.admitted = false;
-          if (it->second.cancelled || r == KillResult::kPermanent || r == KillResult::kIdle) {
-            s->entries.erase(it);  // ended, or retrying cannot help (logged by the kill)
-          } else if (r == KillResult::kSent && ++it->second.kills >= s->timing.max_kills) {
-            s->entries.erase(it);  // see Timing::max_kills
-            gave_up = true;
+          const bool idle = r == KillResult::kIdle && !it->second.reused;
+          if (it->second.cancelled || r == KillResult::kPermanent || idle) {
+            // Ended, or retrying cannot help (logged by the kill). A cancelled ticket
+            // has had its remove(): nobody will ask about it.
+            if (idle && !it->second.cancelled) s->idle.insert(ticket);
+            s->entries.erase(it);
           } else {
             // kCancelled without a cancelled entry is an abandoned worker's: the
             // statement still runs and is the next worker's to kill, at once.
             if (r == KillResult::kDenied) it->second.target.denied_logged = true;
             it->second.busy = false;
+            if (r == KillResult::kSent || r == KillResult::kDenied)
+              slowed = ++it->second.kills == s->timing.max_kills;
+            if (slowed) {  // as they are now: test_set_slowdown() may change them
+              slowed_kills = it->second.kills;
+              slowed_interval = s->timing.slow_rekill;
+            }
+            // A kIdle that was not acted on (see retired_idle()) is looked at again soon.
             if (r != KillResult::kCancelled)
               it->second.next =
-                  Clock::now() + (r == KillResult::kRetry ? s->timing.retry : s->timing.rekill);
+                  Clock::now() + (r == KillResult::kRetry || r == KillResult::kIdle
+                                      ? s->timing.retry
+                                      : it->second.kills >= s->timing.max_kills
+                                            ? s->timing.slow_rekill  // see Timing::max_kills
+                                            : s->timing.rekill);
           }
         }
         s->cv.notify_all();
-        if (gave_up && s->hooks.dropped != nullptr) {
+        if (slowed && s->hooks.slowed != nullptr) {
           lock.unlock();
-          s->hooks.dropped(target);
+          s->hooks.slowed(target, slowed_kills, slowed_interval);
           lock.lock();
         }
       }

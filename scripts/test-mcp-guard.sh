@@ -42,6 +42,10 @@ cleanup() {
 	sql "SET GLOBAL mcp.test_kill_identity_mismatch = OFF" >/dev/null 2>&1
 	sql "SET GLOBAL mcp.test_drop_statement_end = OFF" >/dev/null 2>&1
 	sql "SET GLOBAL mcp.test_kill_delay_ms = 0" >/dev/null 2>&1
+	sql "SET GLOBAL mcp.test_late_kill_ms = 0" >/dev/null 2>&1
+	sql "SET GLOBAL mcp.test_slow_rekill_ms = 0" >/dev/null 2>&1
+	sql "SET GLOBAL mcp.test_fail_deinit = 0" >/dev/null 2>&1
+	sql "SET GLOBAL mcp.test_reattach_delay_ms = 0" >/dev/null 2>&1
 	if [ -n "${ASAN_LOG_DIR:-}" ]; then
 		mkdir -p "$ASAN_LOG_DIR"
 		for ac in "${CNAME_LCTN%-lctn}" "$CNAME_LCTN"; do
@@ -139,6 +143,53 @@ expect "mcp: CALL mysql_mcp tool pack" "$(mcp "CALL mysql_mcp.list_tables('d1')"
 # text is not refused as text a routine of another charset prepared.
 expect "mcp: tool pack call with a non-ASCII argument" "$(mcpu "CALL mysql_mcp.list_tables('$(printf '\346\225\260\346\215\256')'); SELECT 'done'")" "^done$"
 expect "tool pack routines are created under utf8mb4" "$(sql "SELECT COUNT(*) FROM information_schema.routines WHERE routine_schema = 'mysql_mcp' AND character_set_client <> 'utf8mb4'")" "^0$"
+# --- upgrading: a tool pack whose routines were created under latin1 (issue 28) ---------------
+# Before mysql_mcp.sql began with SET NAMES utf8mb4 its routines took the character set of
+# the client that imported it, latin1 for a mysql client in a C locale, and an existing
+# data directory keeps them through an upgrade (docs/MCP_COMPONENTS.md, "Upgrading:
+# re-import the tool pack"). The file is imported here as it was then: without that line,
+# by a latin1 client. The check and the way out are the documented ones; the import of
+# the file as shipped is also what leaves the pack as the rest of this test needs it.
+up_detect="SELECT ROUTINE_NAME, CHARACTER_SET_CLIENT FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA = 'mysql_mcp' AND CHARACTER_SET_CLIENT <> 'utf8mb4'"
+up_arg=$(printf '\346\225\260\346\215\256')
+up_logged() { docker logs "$CNAME" 2>&1 | grep -c 'mcp_guard: refused by mcp\.read_only (.*re-import mysql_mcp\.sql for the tool pack, under utf8mb4)'; }
+out=$(sed '/^SET NAMES utf8mb4;$/d' "$REPO/sql/mcp/mysql_mcp.sql" | docker exec -i "$CNAME" mysql --default-character-set=latin1 -h127.0.0.1 -uroot -ptestpass 2>&1 | grep -v "Using a password")
+expect "upgrade: the tool pack imported as before, without SET NAMES, by a latin1 client" "$out" "^$"
+up_all=$(sql "SELECT COUNT(*) FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA = 'mysql_mcp'")
+up_found=$(sql "$up_detect")
+if [ "$up_all" -gt 0 ] 2>/dev/null && [ "$(printf '%s\n' "$up_found" | grep -c '	latin1$')" = "$up_all" ]; then
+	ok "upgrade: the documented query finds every routine of that pack ($up_all, latin1)"
+else
+	bad "upgrade: the documented query finds every routine of that pack" "$up_all routines, found: $(printf '%s' "$up_found" | tr '\n' ' ' | head -c 200)"
+fi
+up_log0=$(up_logged)
+denied "upgrade: mcp: a call with a non-ASCII argument is refused" "$(mcpu "CALL mysql_mcp.list_tables('$up_arg'); SELECT 'done'")" "mcp.read_only"
+expect "upgrade: the error log line of that refusal says to re-import mysql_mcp.sql" "$(($(up_logged) - up_log0))" "^1$"
+expect "upgrade: mcp: a call with ASCII arguments runs" "$(mcp "CALL mysql_mcp.list_tables('d1')")" "^t	"
+# Having called a routine of that pack, the session has run statements under latin1: its
+# own prepared statements with non-ASCII text are refused from then on (here the EXECUTE,
+# line 3 of the input, once), while its other statements run. The two statements return
+# different rows, so that the one that ran is told from the one that was refused: the
+# direct SELECT's row must be there, the prepared one's must not, and the one error must
+# be the EXECUTE's.
+up_out=$(printf "CALL mysql_mcp.list_tables('d1');\nPREPARE zz_up FROM 'SELECT ''prepared-%s''';\nEXECUTE zz_up;\nSELECT 'direct-%s';\nSELECT 'end';\n" "$up_arg" "$up_arg" |
+	docker exec -i "$CNAME" mysql --default-character-set=utf8mb4 -h127.0.0.1 -umcp -p${MCP_PASS} -N --batch --force 2>&1 | grep -v "Using a password")
+# up_only_execute_refused OUTPUT ARG: of the five statements above only the EXECUTE failed.
+up_only_execute_refused() {
+	[ "$(printf '%s\n' "$1" | grep -c '^ERROR')" = 1 ] &&
+		[ "$(printf '%s\n' "$1" | grep -c '^ERROR 1290 .* at line 3: .*mcp\.read_only')" = 1 ] &&
+		[ "$(printf '%s\n' "$1" | grep -cx "direct-$2")" = 1 ] &&
+		[ "$(printf '%s\n' "$1" | grep -c "prepared-")" = 0 ] &&
+		[ "$(printf '%s\n' "$1" | tail -1)" = "end" ]
+}
+if up_only_execute_refused "$up_out" "$up_arg"; then
+	ok "upgrade: mcp: after a call of that pack the session's prepared statement with non-ASCII text is refused, its other statements run"
+else
+	bad "upgrade: mcp: after a call of that pack the session's prepared statement with non-ASCII text is refused, its other statements run" "got: $(printf '%s' "$up_out" | tr '\n' ' ' | head -c 300)"
+fi
+out=$(docker exec -i "$CNAME" mysql -h127.0.0.1 -uroot -ptestpass <"$REPO/sql/mcp/mysql_mcp.sql" 2>&1 | grep -v "Using a password")
+expect "upgrade: after importing mysql_mcp.sql again the documented query finds nothing" "$out$(sql "$up_detect")" "^$"
+expect "upgrade: mcp: and the call with a non-ASCII argument runs (EXECUTE ON mysql_mcp.* was kept)" "$(mcpu "CALL mysql_mcp.list_tables('$up_arg'); SELECT 'done'")" "^done$"
 expect "mcp: EXPLAIN" "$(mcp "EXPLAIN SELECT * FROM d1.t")" "SIMPLE|Table scan"
 expect "mcp: session counted while connected" "$(mcp "SHOW GLOBAL STATUS LIKE 'mcp.sessions_connected'")" "	1$"
 
@@ -781,7 +832,9 @@ if has_test_hook test_drop_statement_end; then
 	else
 		bad "lost statement end: no stale ticket kills the connection's later statements" "got: $(tr '\n' ' ' <"$orph_dir/out" | head -c 200)"
 	fi
-	if [ "$took" -le 2 ]; then ok "lost statement end: later statements are watched again (DO SLEEP(4) stopped in ${took}s)"; else bad "lost statement end: later statements are watched again" "DO SLEEP(4) took ${took}s"; fi
+	# Stopped by a KILL, not ended early by another error: an interrupted DO SLEEP() ends
+	# with no output or with error 1317.
+	if [ "$took" -le 2 ] && ! grep '^ERROR' "$orph_dir/out" | grep -Evq '^ERROR (1317|3024) '; then ok "lost statement end: later statements are watched again (DO SLEEP(4) stopped in ${took}s)"; else bad "lost statement end: later statements are watched again" "DO SLEEP(4) took ${took}s, out: $(tr '\n' ' ' <"$orph_dir/out" | tail -c 200)"; fi
 	rm -rf "$orph_dir"
 else
 	skip "lost statement end (3 checks)" "guard built without MCP_GUARD_TEST_HOOKS: mcp.test_drop_statement_end does not exist"
@@ -825,6 +878,49 @@ if has_test_hook test_drop_statement_end; then
 	rm -rf "$idle_dir"
 else
 	skip "lost statement end, idle connection (2 checks)" "guard built without MCP_GUARD_TEST_HOOKS: mcp.test_drop_statement_end does not exist"
+fi
+# --- ... and the lost end was an EXECUTE's: the next statement must not run under its ticket ----
+# An EXECUTE that loses its end before its prepared statement starts leaves the guard
+# expecting that start, so the connection's next statement is taken for it and runs under
+# the EXECUTE's ticket instead of registering. On a connection that idles past the floor
+# first, the watchdog has dropped that ticket by then (above): the statement ran with no
+# deadline at all, a DO SLEEP(4) for its 4 s. The EXECUTE here names no prepared statement,
+# so it fails after the guard admitted it and nothing clears the expectation; the client
+# prints its error 1243, which is how the test knows it has run without sending the
+# connection another statement.
+if has_test_hook test_drop_statement_end; then
+	kills() { sql "SHOW GLOBAL STATUS LIKE 'mcp.watchdog_kills'" | cut -f2; }
+	exe_dir=$(mktemp -d)
+	mkfifo "$exe_dir/in"
+	docker exec -i "$CNAME" mysql --default-character-set=utf8mb4 -h127.0.0.1 -umcp -p${MCP_PASS} -N --batch --force --unbuffered <"$exe_dir/in" >"$exe_dir/out" 2>&1 &
+	exe=$!
+	exec 4>"$exe_dir/in"
+	sql "SET GLOBAL mcp.test_drop_statement_end = ON" >/dev/null
+	kills_before=$(kills)
+	printf "EXECUTE zz_no_such_statement;\n" >&4
+	for _ in $(seq 1 50); do grep -q '^ERROR 1243 ' "$exe_dir/out" && break; sleep 0.2; done
+	sql "SET GLOBAL mcp.test_drop_statement_end = OFF" >/dev/null
+	sleep 3
+	kills_idle=$(kills)
+	if grep -q '^ERROR 1243 ' "$exe_dir/out" && [ -n "$kills_before" ] && [ "$kills_idle" = "$kills_before" ]; then
+		ok "lost EXECUTE end, idle connection: the EXECUTE ran, and no KILL QUERY is sent at the connection"
+	else
+		bad "lost EXECUTE end, idle connection: the EXECUTE ran, and no KILL QUERY is sent at the connection" "mcp.watchdog_kills $kills_before -> $kills_idle, out: $(tr '\n' ' ' <"$exe_dir/out" | head -c 200)"
+	fi
+	start=$(date +%s)
+	printf "DO SLEEP(4);\nSELECT 'end';\n" >&4
+	exec 4>&-
+	wait "$exe"
+	took=$(($(date +%s) - start))
+	kills_after=$(kills)
+	if [ "$took" -le 2 ] && [ "$kills_after" = "$((kills_idle + 1))" ] && grep -q '^end$' "$exe_dir/out"; then
+		ok "lost EXECUTE end, idle connection: its next statement is watched, and stopped by one KILL (${took}s)"
+	else
+		bad "lost EXECUTE end, idle connection: its next statement is watched, and stopped by one KILL" "DO SLEEP(4) took ${took}s, mcp.watchdog_kills $kills_idle -> $kills_after"
+	fi
+	rm -rf "$exe_dir"
+else
+	skip "lost EXECUTE end, idle connection (2 checks)" "guard built without MCP_GUARD_TEST_HOOKS: mcp.test_drop_statement_end does not exist"
 fi
 # --- many statements expire at once (maintainer: the watchdog was never stress-run) -----------
 # 20 sessions each start DO SLEEP(90) under a raised 8 s floor. A startup barrier first
@@ -935,6 +1031,47 @@ sqllocal "SET GLOBAL lc_messages = 'en_US'"
 if [ "$took" -ge 2 ] && [ "$took" -le 6 ]; then ok "proxy-authenticated session: DO SLEEP(3) runs to completion (${took}s)"; else bad "proxy-authenticated session: DO SLEEP(3) runs to completion" "took ${took}s"; fi
 expect "proxy-authenticated session: 1095 logged exactly once, no retry loop" "$wlog_after" "^$((wlog_before + 1))$"
 expect "the watchdog log line names error 1095 and the reason" "$(docker logs "$CNAME" 2>&1 | grep 'mcp_guard: watchdog' | tail -1)" "1095"
+# --- ... and a proxy session that idles after a lost statement end is not probed every 5 s for good
+# The kill session cannot see a proxy-authenticated connection in its process list, so it
+# cannot tell that the connection runs nothing, and its KILL is refused (1095) each time:
+# a kill session every 5 s for as long as the connection stayed open and idle. Refused
+# KILLs now count towards the slow-down like the others (120 of them, then one a minute;
+# with mcp.test_slow_rekill_ms, guard test builds only, 2 of them, then one every that
+# many milliseconds). Here: refused at 1 s and 6 s, then not before 26 s (it was 11 s).
+if has_test_hook test_slow_rekill_ms && has_test_hook test_drop_statement_end; then
+	kills() { sql "SHOW GLOBAL STATUS LIKE 'mcp.watchdog_kills'" | cut -f2; }
+	px_dir=$(mktemp -d)
+	mkfifo "$px_dir/in"
+	docker exec -i "$CNAME" mysql --default-character-set=utf8mb4 -h127.0.0.1 -usproxy -psproxypass1 -N --batch --force --unbuffered <"$px_dir/in" >"$px_dir/out" 2>&1 &
+	px=$!
+	exec 4>"$px_dir/in"
+	sql "SET GLOBAL mcp.test_slow_rekill_ms = 20000; SET GLOBAL mcp.test_drop_statement_end = ON" >/dev/null
+	kills_before=$(kills)
+	printf "SELECT 'orphaned';\n" >&4
+	for _ in $(seq 1 50); do grep -q '^orphaned$' "$px_dir/out" && break; sleep 0.2; done
+	sql "SET GLOBAL mcp.test_drop_statement_end = OFF" >/dev/null
+	sleep 14
+	kills_idle=$(kills)
+	if grep -q '^orphaned$' "$px_dir/out" && [ -n "$kills_before" ] && [ "$kills_idle" = "$((kills_before + 2))" ]; then
+		ok "lost statement end, idle proxy session: 2 refused KILLs in 14 s, the third is not due at 11 s"
+	else
+		bad "lost statement end, idle proxy session: 2 refused KILLs in 14 s, the third is not due at 11 s" "mcp.watchdog_kills $kills_before -> $kills_idle"
+	fi
+	start=$(date +%s)
+	printf "DO SLEEP(2);\nSELECT 'end';\n" >&4
+	exec 4>&-
+	wait "$px"
+	took=$(($(date +%s) - start))
+	if [ "$took" -ge 2 ] && [ "$took" -le 5 ] && grep -q '^end$' "$px_dir/out" && ! grep -q '^ERROR' "$px_dir/out"; then
+		ok "lost statement end, idle proxy session: its next statements run (${took}s)"
+	else
+		bad "lost statement end, idle proxy session: its next statements run" "took ${took}s, out: $(tr '\n' ' ' <"$px_dir/out" | head -c 200)"
+	fi
+	sql "SET GLOBAL mcp.test_slow_rekill_ms = 0" >/dev/null
+	rm -rf "$px_dir"
+else
+	skip "lost statement end, idle proxy session (2 checks)" "guard built without MCP_GUARD_TEST_HOOKS: mcp.test_slow_rekill_ms does not exist"
+fi
 sqllocal "SET GLOBAL check_proxy_users = OFF; SET GLOBAL sha256_password_proxy_users = OFF; DROP USER sproxy@'%'; DROP USER mcpacc@'%'" >/dev/null
 # --- a KILL denied because the statement is inside a DEFINER routine is retried ----------------
 # While a session runs a SQL SECURITY DEFINER routine it runs as the definer, and the
@@ -944,10 +1081,42 @@ sqllocal "SET GLOBAL check_proxy_users = OFF; SET GLOBAL sha256_password_proxy_u
 # without a retry SLEEP(30) would run to its end.
 sqllocal "CREATE FUNCTION d1.f_nap() RETURNS INT NO SQL SQL SECURITY DEFINER RETURN SLEEP(0.5); GRANT EXECUTE ON FUNCTION d1.f_nap TO mcp@'%'" >/dev/null
 start=$(date +%s)
-mcp "DO d1.f_nap(), d1.f_nap(), d1.f_nap(), d1.f_nap(), d1.f_nap(), d1.f_nap(), SLEEP(30)" >/dev/null
+nap_out=$(mcp "DO d1.f_nap(), d1.f_nap(), d1.f_nap(), d1.f_nap(), d1.f_nap(), d1.f_nap(), SLEEP(30)")
 took=$(($(date +%s) - start))
-if [ "$took" -le 15 ]; then ok "a statement inside a DEFINER routine at its first kill is still stopped (${took}s)"; else bad "a statement inside a DEFINER routine at its first kill is still stopped" "took ${took}s"; fi
+if [ "$took" -le 15 ] && { [ -z "$nap_out" ] || printf '%s' "$nap_out" | grep -Eq '^ERROR (1317|3024) '; }; then ok "a statement inside a DEFINER routine at its first kill is still stopped (${took}s)"; else bad "a statement inside a DEFINER routine at its first kill is still stopped" "took ${took}s out='$nap_out'"; fi
 sqllocal "DROP FUNCTION d1.f_nap" >/dev/null
+# --- a statement that takes one KILL after another stays watched (test-only hook) --------------
+# A bare SLEEP() ends quietly when it is killed, and a stored procedure then goes on with its
+# next statement: such a procedure takes one KILL per statement. The watchdog gave a
+# statement up after 120 KILLs (ten minutes), with one log line, and what was left of the
+# procedure ran unwatched. It now keeps the statement and sends one KILL a minute from then
+# on. With mcp.test_slow_rekill_ms (guard test builds only) that is after 2 KILLs, and one
+# every that many milliseconds: four DO SLEEP(8) are killed at 1 s, 6 s, 8 s and 10 s. Given
+# up after the second, the last two ran their 8 s each (22 s).
+if has_test_hook test_slow_rekill_ms; then
+	kills() { sql "SHOW GLOBAL STATUS LIKE 'mcp.watchdog_kills'" | cut -f2; }
+	out=$(printf 'DELIMITER $$\nCREATE PROCEDURE mysql_mcp.zz_guard_test_naps() SQL SECURITY INVOKER BEGIN DO SLEEP(8); DO SLEEP(8); DO SLEEP(8); DO SLEEP(8); SET @zz_naps = 4; END$$\n' |
+		docker exec -i "$CNAME" mysql -h127.0.0.1 -uroot -ptestpass 2>&1 | grep -v "Using a password")
+	expect "slowed kills fixture" "$out" "^$"
+	sql "SET GLOBAL mcp.test_slow_rekill_ms = 2000" >/dev/null
+	slowed_before=$(docker logs "$CNAME" 2>&1 | grep -c 'mcp_guard: watchdog.*still registered after 2 KILL QUERY statements; from now on one is sent every 2 s$')
+	kills_before=$(kills)
+	start=$(date +%s)
+	naps_out=$(mcp "CALL mysql_mcp.zz_guard_test_naps(); SELECT CONCAT('naps=', @zz_naps)")
+	took=$(($(date +%s) - start))
+	kills_after=$(kills)
+	# No error: every KILL ended one DO SLEEP() and the procedure reached its end.
+	if [ "$took" -ge 9 ] && [ "$took" -le 13 ] && [ "$naps_out" = "naps=4" ] && [ -n "$kills_before" ] && [ "$kills_after" = "$((kills_before + 4))" ]; then
+		ok "a procedure that takes a KILL per statement is still watched after the slow-down (4 KILLs, ${took}s)"
+	else
+		bad "a procedure that takes a KILL per statement is still watched after the slow-down" "took ${took}s, out='$naps_out', mcp.watchdog_kills $kills_before -> $kills_after"
+	fi
+	slowed_after=$(docker logs "$CNAME" 2>&1 | grep -c 'mcp_guard: watchdog.*still registered after 2 KILL QUERY statements; from now on one is sent every 2 s$')
+	expect "the slow-down is logged once for the statement, with the 2 KILLs and the 2 s in effect" "$((slowed_after - slowed_before))" "^1$"
+	sql "SET GLOBAL mcp.test_slow_rekill_ms = 0; DROP PROCEDURE mysql_mcp.zz_guard_test_naps" >/dev/null
+else
+	skip "slowed kills (3 checks)" "guard built without MCP_GUARD_TEST_HOOKS: mcp.test_slow_rekill_ms does not exist"
+fi
 # --- kill-identity mismatch negative test (first-round item 7; test-only hook) ----------------
 # Guard test builds define MCP_GUARD_TEST_HOOKS=1 and register global bool
 # mcp.test_kill_identity_mismatch (default OFF; published release builds omit both).
@@ -973,7 +1142,7 @@ if has_test_hook test_kill_identity_mismatch; then
 	mismatch_wl_after=$(docker logs "$CNAME" 2>&1 | grep -c "effective account is not the registered one; KILL refused before it ran" || true)
 	expect "kill-identity mismatch: exactly one refusal logged, kPermanent no retry loop" "$((mismatch_wl_after - mismatch_wl_before))" "^1$"
 	sql "SET GLOBAL mcp.test_kill_identity_mismatch = OFF" >/dev/null
-	start=$(date +%s); mismatch_killed=$(mcp "DO SLEEP(3)"); took_kill=$(($(date +%s) - start)); if [ "$took_kill" -le 2 ] || printf '%s' "$mismatch_killed" | grep -Eq 'ERROR (1317|3024)'; then ok "kill-identity mismatch OFF: watchdog KILL works again (${took_kill}s)"; else bad "kill-identity mismatch OFF: watchdog KILL works again" "took ${took_kill}s out='$mismatch_killed'"; fi
+	start=$(date +%s); mismatch_killed=$(mcp "DO SLEEP(3)"); took_kill=$(($(date +%s) - start)); if [ "$took_kill" -le 2 ] && { [ -z "$mismatch_killed" ] || printf '%s' "$mismatch_killed" | grep -Eq '^ERROR (1317|3024) '; }; then ok "kill-identity mismatch OFF: watchdog KILL works again (${took_kill}s)"; else bad "kill-identity mismatch OFF: watchdog KILL works again" "took ${took_kill}s out='$mismatch_killed'"; fi
 else
 	skip "kill-identity mismatch (4 checks)" "guard built without MCP_GUARD_TEST_HOOKS: mcp.test_kill_identity_mismatch does not exist"
 fi
@@ -1011,9 +1180,61 @@ if has_test_hook test_kill_delay_ms; then
 	sql "SET GLOBAL mcp.test_kill_delay_ms = 0" >/dev/null
 	sleep 1   # (the blocked kill returned at 7 s, before the two statements were done)
 	start=$(date +%s); blk_killed=$(mcp "DO SLEEP(5)"); took=$(($(date +%s) - start))
-	if [ "$took" -le 3 ]; then ok "blocked kill: the watchdog kills again afterwards (${took}s)"; else bad "blocked kill: the watchdog kills again afterwards" "took ${took}s out='$blk_killed'"; fi
+	if [ "$took" -le 3 ] && { [ -z "$blk_killed" ] || printf '%s' "$blk_killed" | grep -Eq '^ERROR (1317|3024) '; }; then ok "blocked kill: the watchdog kills again afterwards (${took}s)"; else bad "blocked kill: the watchdog kills again afterwards" "took ${took}s out='$blk_killed'"; fi
 else
 	skip "blocked kill (2 checks)" "guard built without MCP_GUARD_TEST_HOOKS: mcp.test_kill_delay_ms does not exist"
+fi
+# --- a KILL that is late (test-only hook) --------------------------------------------------------
+# A statement's end waits for a KILL that is executing, for 5 s at most; a KILL statement
+# that takes longer arrives afterwards, on whatever the connection runs then (KILL QUERY
+# names the connection). mcp.test_late_kill_ms (guard test builds only) makes every KILL
+# statement take that long, and holds the next statement of the session at its start
+# until the KILL has arrived. With 8 s: N = DO SLEEP(2) passes the 1 s floor, its KILL is
+# admitted at 1 s and arrives at 9 s; N ends at 2 s and its end stops waiting at 7 s.
+#  - The statement after N starts at 7 s and is held, so the KILL arrives on it at 9 s,
+#    where the server no longer discards it (the statement failed with error 1317). The
+#    guard refuses it instead, before it runs, and the statement after that runs.
+#  - The same with the three statements in one packet: the refusal ends the packet.
+#  - With the hook set back to 0 while the KILL sleeps, nothing is held: the statements
+#    sent at 7 s are refused because the KILL has not returned.
+if has_test_hook test_late_kill_ms; then
+	# mcpf SQL: statements from stdin, going on after an error.
+	mcpf() { printf '%s\n' "$1" | docker exec -i "$CNAME" mysql --default-character-set=utf8mb4 -h127.0.0.1 -umcp -p${MCP_PASS} -N --batch --force 2>&1 | grep -v "Using a password"; }
+	late_logged() { docker logs "$CNAME" 2>&1 | grep -c 'mcp_guard: watchdog: .*the KILL QUERY of a statement that has ended did not return in time'; }
+	late_refused() { printf '%s\n' "$1" | grep -c 'ERROR 1290 .*mcp\.max_execution_time_ms'; }
+	sql "SET GLOBAL mcp.max_execution_time_ms = 1000; SET GLOBAL mcp.test_late_kill_ms = 8000" >/dev/null
+	late_log0=$(late_logged)
+	late_out=$(mcpf "DO SLEEP(2); SELECT COUNT(*) FROM d1.t; SELECT 'third';")
+	if [ "$(late_refused "$late_out")" = 1 ] && [ "$(printf '%s\n' "$late_out" | tail -1)" = "third" ] && ! printf '%s' "$late_out" | grep -q 'ERROR 1317'; then
+		ok "late KILL: the statement it arrives on is refused, not interrupted, and the next one runs"
+	else
+		bad "late KILL: the statement it arrives on is refused, not interrupted, and the next one runs" "got: $(printf '%s' "$late_out" | tr '\n' ' ' | head -c 300)"
+	fi
+	expect "late KILL: the statement end that stopped waiting for it is logged" "$(($(late_logged) - late_log0))" "^1$"
+	late_out=$(packet "DO SLEEP(2); SELECT COUNT(*) FROM d1.t; SELECT 'third'")
+	if [ "$(late_refused "$late_out")" = 1 ] && ! printf '%s' "$late_out" | grep -Eq 'ERROR 1317|third'; then
+		ok "late KILL: the same in one packet, and the refusal ends the packet"
+	else
+		bad "late KILL: the same in one packet, and the refusal ends the packet" "got: $(printf '%s' "$late_out" | tr '\n' ' ' | head -c 300)"
+	fi
+	late_file=$(mktemp)
+	mcpf "DO SLEEP(2); SELECT 'second'; SELECT 'third';" >"$late_file" 2>&1 &
+	late_pid=$!
+	wait_blk 2 || bad "late KILL: background session reached DO SLEEP(2)" "not seen in 5 s"
+	sleep 2   # the KILL was admitted at 1 s and sleeps
+	sql "SET GLOBAL mcp.test_late_kill_ms = 0" >/dev/null
+	wait "$late_pid"
+	late_out=$(cat "$late_file"); rm -f "$late_file"
+	if [ "$(late_refused "$late_out")" = 2 ] && ! printf '%s' "$late_out" | grep -Eq 'ERROR 1317|second|third'; then
+		ok "late KILL: the session's statements are refused until it has returned"
+	else
+		bad "late KILL: the session's statements are refused until it has returned" "got: $(printf '%s' "$late_out" | tr '\n' ' ' | head -c 300)"
+	fi
+	sleep 3   # (that KILL returns at 9 s; the session ended at 7 s)
+	start=$(date +%s); late_killed=$(mcp "DO SLEEP(5)"); took=$(($(date +%s) - start))
+	if [ "$took" -le 3 ] && { [ -z "$late_killed" ] || printf '%s' "$late_killed" | grep -Eq '^ERROR (1317|3024) '; }; then ok "late KILL: the watchdog kills again afterwards (${took}s)"; else bad "late KILL: the watchdog kills again afterwards" "took ${took}s out='$late_killed'"; fi
+else
+	skip "late KILL (5 checks)" "guard built without MCP_GUARD_TEST_HOOKS: mcp.test_late_kill_ms does not exist"
 fi
 sql "SET GLOBAL mcp.max_execution_time_ms = 0" >/dev/null
 expect "mcp: no limit once the floor is 0" "$(mcp "SELECT @@max_execution_time")" "^0$"
@@ -1094,7 +1315,7 @@ sql "SET GLOBAL mcp.max_execution_time_ms = 1500" >/dev/null
 sql "SET GLOBAL mcp.max_execution_time_ms = 0" >/dev/null
 
 # --- mcp.log_denials -----------------------------------------------------------------------------
-expect "refusals are written to the error log" "$(docker logs "$CNAME" 2>&1 | grep 'mcp_guard: refused by' | tail -3)" '\[MY-011071\] \[mcp_guard\] mcp_guard: refused by mcp\.(read_only|max_execution_time_ms): MCP connection [0-9]+'
+expect "refusals are written to the error log" "$(docker logs "$CNAME" 2>&1 | grep 'mcp_guard: refused by' | tail -3)" '\[MY-011071\] \[mcp_guard\] mcp_guard: refused by mcp\.(read_only|max_execution_time_ms)( \([^)]*\))?: MCP connection [0-9]+'
 mcp "SELECT 'token=hunter2' FROM d1.t FOR UPDATE" >/dev/null
 mcp "SET SESSION sql_mode = 'NO_BACKSLASH_ESCAPES'; SELECT 'a\\', 'token=hunter2' FROM d1.t FOR UPDATE" >/dev/null
 expect "error log redacts string literals" "$(docker logs "$CNAME" 2>&1 | grep 'mcp_guard: refused by' | grep -c 'hunter2')" "^0$"
@@ -1125,6 +1346,67 @@ docker exec -i "$CNAME" mysql -h127.0.0.1 -uapp -papppass1 --comments -e "/* mcp
 expect "unlabeled statements and other accounts add no rows" "$(sql "SELECT COUNT(*) FROM performance_schema.mcp_tool_calls")" "^4$"
 expect "rows read in order and by a self-join" "$(sql "SELECT GROUP_CONCAT(REQUEST_ID ORDER BY REQUEST_ID DESC), (SELECT COUNT(*) FROM performance_schema.mcp_tool_calls a JOIN performance_schema.mcp_tool_calls b USING (REQUEST_ID)) FROM performance_schema.mcp_tool_calls")" "^t-4,t-3,t-2,t-1	4$"
 expect "mcp_tool_calls is read-only" "$(sql "DELETE FROM performance_schema.mcp_tool_calls")" "ERROR"
+# A tool call's statement is the labeled OUTERMOST statement. An EXECUTE (the labeled statement
+# itself, or one inside the procedure it CALLs, which is every tool-pack procedure) runs its
+# prepared statement as a second top-level statement inside itself. That one used to be
+# tracked as a statement of its own: its text has no label, so the labeled statement was
+# forgotten and its end recorded nothing (no time, no error, no refusal), and prepared text
+# with a label of its own was counted as one more statement or opened another call.
+# callx REQ: TOOL, STATEMENTS, ERRORS, DENIED, and whether at least 0.3 s were measured.
+callx() { sql "SELECT CONCAT_WS(',', TOOL, STATEMENTS, ERRORS, DENIED, LATENCY_US >= 300000 AND LAST_SEEN >= FIRST_SEEN + INTERVAL 300000 MICROSECOND) FROM performance_schema.mcp_tool_calls WHERE REQUEST_ID = '$1'"; }
+tc_slow="SELECT SLEEP(0.3)"
+mcpc "PREPARE tc FROM '$tc_slow'; /* mcp:tool=tc req=x-1 */ EXECUTE tc" >/dev/null
+expect "a labeled EXECUTE: its time is recorded at its end" "$(callx x-1)" "^tc,1,0,0,1$"
+mcpc "PREPARE tc FROM '/* mcp:tool=inner req=x-2i */ $tc_slow'; /* mcp:tool=tc req=x-2 */ EXECUTE tc; PREPARE tc FROM '/* mcp:tool=inner req=x-3 */ $tc_slow'; /* mcp:tool=tc req=x-3 */ EXECUTE tc" >/dev/null
+expect "a labeled EXECUTE: a label in the prepared text is not another call" "$(callx x-2)/$(callx x-2i)" "^tc,1,0,0,1/$"
+expect "a labeled EXECUTE: a label in the prepared text is not another statement" "$(callx x-3)" "^tc,1,0,0,1$"
+mcpc "PREPARE tc FROM 'SELECT COUNT(*) FROM d1.t WHERE i = (SELECT 1 UNION SELECT 2)'; /* mcp:tool=tc req=x-4 */ EXECUTE tc" >/dev/null
+expect "a labeled EXECUTE whose prepared statement fails counts an error" "$(callx x-4)" "^tc,1,1,0,0$"
+mcpc "PREPARE tc FROM 'INSERT INTO d1.t VALUES (7)'; /* mcp:tool=tc req=x-5 */ EXECUTE tc" >/dev/null
+expect "a labeled EXECUTE whose prepared statement is refused counts it, once" "$(callx x-5)" "^tc,1,1,1,0$"
+mcpc "/* mcp:tool=list_tables req=x-6 */ CALL mysql_mcp.list_tables('d1')" >/dev/null
+expect "a labeled tool-pack CALL: its time is recorded at its end" "$(sql "SELECT CONCAT_WS(',', TOOL, STATEMENTS, ERRORS, DENIED, LATENCY_US > 0 AND LAST_SEEN > FIRST_SEEN) FROM performance_schema.mcp_tool_calls WHERE REQUEST_ID = 'x-6'")" "^list_tables,1,0,0,1$"
+# Procedures with dynamic SQL, as the tool pack's are. SQL SECURITY INVOKER: see the nested
+# EXECUTE fixture above. zz_guard_test_tc(s, labeled): two EXECUTEs of s seconds each, the
+# prepared text labeled or not; zz_guard_test_tcw: an EXECUTE that is refused, and handled.
+out=$(printf 'DELIMITER $$\nCREATE PROCEDURE mysql_mcp.zz_guard_test_tc(IN s DOUBLE, IN labeled INT) SQL SECURITY INVOKER BEGIN SET @zz_q = CONCAT(IF(labeled, \047/* mcp:tool=inner req=x-8i */ \047, \047\047), \047SELECT COUNT(*) INTO @zz_n FROM (SELECT 1) AS zz_one WHERE SLEEP(\047, s, \047) = 0\047); PREPARE zz_s FROM @zz_q; EXECUTE zz_s; EXECUTE zz_s; DEALLOCATE PREPARE zz_s; END$$\nCREATE PROCEDURE mysql_mcp.zz_guard_test_tcw() SQL SECURITY INVOKER BEGIN DECLARE CONTINUE HANDLER FOR SQLEXCEPTION SET @zz_h = 1; PREPARE zz_s FROM \047INSERT INTO d1.t VALUES (7)\047; EXECUTE zz_s; DEALLOCATE PREPARE zz_s; END$$\n' |
+	docker exec -i "$CNAME" mysql -h127.0.0.1 -uroot -ptestpass 2>&1 | grep -v "Using a password")
+expect "tool-call CALL fixtures" "$out" "^$"
+mcpc "/* mcp:tool=tc req=x-7 */ CALL mysql_mcp.zz_guard_test_tc(0.15, 0); /* mcp:tool=tc req=x-7 */ SELECT 1" >/dev/null
+expect "a labeled CALL with EXECUTEs inside: one statement, its whole time" "$(callx x-7)" "^tc,2,0,0,1$"
+mcpc "/* mcp:tool=tc req=x-8 */ CALL mysql_mcp.zz_guard_test_tc(0.15, 1)" >/dev/null
+expect "a labeled CALL: labeled prepared text inside is not another call" "$(callx x-8)/$(callx x-8i)" "^tc,1,0,0,1/$"
+mcpc "/* mcp:tool=tc req=x-9 */ CALL mysql_mcp.zz_guard_test_tcw()" >/dev/null
+expect "a labeled CALL that handles a refused EXECUTE: denied, and the CALL's own status" "$(callx x-9)" "^tc,1,0,1,0$"
+# Stopped by the watchdog at the 1 s floor: the CALL's end is the error (1317 or 3024).
+sql "SET GLOBAL mcp.max_execution_time_ms = 1000" >/dev/null
+mcpc "/* mcp:tool=tc req=x-10 */ CALL mysql_mcp.zz_guard_test_tc(3, 0)" >/dev/null
+sql "SET GLOBAL mcp.max_execution_time_ms = 0" >/dev/null
+expect "a labeled CALL stopped at the time floor: an error, and the time it ran" "$(callx x-10),$(sql "SELECT LATENCY_US < 2500000 FROM performance_schema.mcp_tool_calls WHERE REQUEST_ID = 'x-10'")" "^tc,1,1,0,1,1$"
+sql "DROP PROCEDURE mysql_mcp.zz_guard_test_tc; DROP PROCEDURE mysql_mcp.zz_guard_test_tcw" >/dev/null
+# The prepared statement the server runs twice (ER_NEED_REPREPARE, as in the reprepare case
+# above): two top-level starts inside the one labeled EXECUTE. ONE connection.
+sql "CREATE TABLE d1.rp (i INT)" >/dev/null
+tc_dir=$(mktemp -d)
+mkfifo "$tc_dir/in"
+docker exec -i "$CNAME" mysql --default-character-set=utf8mb4 -h127.0.0.1 -umcp -p${MCP_PASS} -N --batch --force --unbuffered --comments <"$tc_dir/in" >"$tc_dir/out" 2>&1 &
+tc=$!
+exec 4>"$tc_dir/in"
+printf "PREPARE zz_rp FROM 'SELECT COUNT(*) INTO @zz_m FROM d1.rp WHERE SLEEP(0.3) = 0 OR i IS NULL';\nEXECUTE zz_rp;\nSELECT 'prepared';\n" >&4
+for _ in $(seq 1 50); do grep -q '^prepared$' "$tc_dir/out" && break; sleep 0.2; done
+tc_before=$(sql "SHOW GLOBAL STATUS LIKE 'Com_stmt_reprepare'" | cut -f2)
+sql "ALTER TABLE d1.rp ADD COLUMN j INT; INSERT INTO d1.rp VALUES (1, 1)" >/dev/null
+printf "/* mcp:tool=tc req=x-11 */ EXECUTE zz_rp;\nSELECT 'end';\n" >&4
+exec 4>&-
+wait "$tc"
+tc_after=$(sql "SHOW GLOBAL STATUS LIKE 'Com_stmt_reprepare'" | cut -f2)
+if [ "$tc_after" -gt "$tc_before" ] 2>/dev/null && grep -q '^end$' "$tc_dir/out"; then
+	expect "a labeled EXECUTE the server runs twice (reprepare): one statement, its time" "$(callx x-11)" "^tc,1,0,0,1$"
+else
+	bad "a labeled EXECUTE the server runs twice (reprepare): one statement, its time" "Com_stmt_reprepare $tc_before -> $tc_after, out: $(tr '\n' ' ' <"$tc_dir/out" | head -c 200)"
+fi
+rm -rf "$tc_dir"
+sql "DROP TABLE d1.rp" >/dev/null
 
 status=$(sql "SHOW GLOBAL STATUS LIKE 'mcp.%'")
 expect "status: statements_denied counted" "$status" "mcp.statements_denied	[1-9]"
@@ -1193,10 +1475,273 @@ if [ "$un_blocked" = 1 ]; then
 	# is doing (it wakes about now, finds its kill refused and ends).
 	sql "SET GLOBAL mcp.max_execution_time_ms = 1000" >/dev/null
 	start=$(date +%s); un_killed=$(mcp "DO SLEEP(5)"); took=$(($(date +%s) - start))
-	if [ "$took" -le 3 ]; then ok "reinstalled after that uninstall: the watchdog kills (${took}s)"; else bad "reinstalled after that uninstall: the watchdog kills" "took ${took}s out='$un_killed'"; fi
+	if [ "$took" -le 3 ] && { [ -z "$un_killed" ] || printf '%s' "$un_killed" | grep -Eq '^ERROR (1317|3024) '; }; then ok "reinstalled after that uninstall: the watchdog kills (${took}s)"; else bad "reinstalled after that uninstall: the watchdog kills" "took ${took}s out='$un_killed'"; fi
 	sleep 6   # the thread left behind has finished by now: the server must still be there
 	expect "reinstalled after that uninstall: the server is up and the guard enforces" "$(mcp "CREATE TABLE d1.un (a INT)")" "ERROR 1290 .*mcp.read_only"
 	sql "SET GLOBAL mcp.max_execution_time_ms = 0" >/dev/null
+fi
+
+# --- an uninstall that fails -------------------------------------------------------------------
+# The server takes a component off its event channels as the first step of an UNINSTALL
+# COMPONENT and does not put it back when the unload then fails: the guard stays loaded,
+# with its variables, and is shown no statement. What is checked is that the state can be
+# told (status variable mcp.detached, the error log) and that it ends as the docs say:
+# SELECT mcp_guard_reattach() puts the guard back to work wherever the failure left the
+# function, and UNINSTALL again until it succeeds, then INSTALL, does everywhere.
+# Two failures need no test hook:
+#  - the server refuses the unload (error 3540) while another session holds the guard's
+#    services, as every session does that has run a statement since the install: X;
+#  - the guard's deinit fails because performance_schema.mcp_tool_calls cannot be dropped
+#    while a session holds a metadata lock on it: A, which connects while the guard is
+#    detached and so holds none of its services.
+# Both leave the guard with all it enforces with.
+fu_detached() { sql "SELECT COUNT(*) FROM mysql.component WHERE component_urn = 'file://component_mcp_guard'; SHOW STATUS LIKE 'mcp.detached'" | tr '\n\t' '  '; }
+fu_logged() { docker logs "$CNAME" 2>&1 | grep -c -- "$1"; }
+# fu_enforcing LABEL: an MCP write is refused, mcp.statements_total advances, not detached.
+fu_enforcing() {
+	local t0 t1 out
+	t0=$(sql "SHOW STATUS LIKE 'mcp.statements_total'" | cut -f2)
+	out=$(mcp "INSERT INTO d1.t VALUES (7)")
+	t1=$(sql "SHOW STATUS LIKE 'mcp.statements_total'" | cut -f2)
+	if printf '%s\n' "$out" | grep -Eq 'ERROR 1290 .*mcp.read_only' && [ "${t1:-0}" -gt "${t0:-0}" ] 2>/dev/null &&
+		[ "$(sql "SHOW STATUS LIKE 'mcp.detached'" | cut -f2)" = OFF ]; then
+		ok "$1"
+	else
+		bad "$1" "out='$(printf '%s' "$out" | head -c 120)' mcp.statements_total ${t0:-?} -> ${t1:-?}"
+	fi
+}
+# fu_client DIR SQL [USER PASSWORD]: a session (root's by default) that runs SQL and then
+# stays connected until fd 3 is closed. --force: a refused statement does not end it.
+fu_client() {
+	mkfifo "$1/in"
+	docker exec -i "$CNAME" mysql --default-character-set=utf8mb4 --unbuffered --force -h127.0.0.1 -u"${3:-root}" -p"${4:-testpass}" -N <"$1/in" >"$1/out" 2>&1 &
+	fu_pid=$!
+	exec 3>"$1/in"
+	printf '%s SELECT %s;\n' "$2" "'fu ready'" >&3
+	for _ in $(seq 1 40); do grep -q 'fu ready' "$1/out" 2>/dev/null && return 0; sleep 0.25; done
+	return 1
+}
+fu_reattach() { sql "SELECT mcp_guard_reattach()"; }
+fu_reattached='mcp_guard: re-attached by root@% with mcp_guard_reattach()'
+fu_dir=$(mktemp -d)
+fu_client "$fu_dir" "" || bad "failed uninstall: idle session X" "did not get ready"
+fu_before=$(fu_logged 'mcp_guard: UNINSTALL COMPONENT: the server has taken the guard off its event channels')   # earlier uninstalls logged it too
+expect "mcp_guard_reattach() on a guard that is not detached does nothing and says so" "$(fu_reattach)$(fu_logged "$fu_reattached")" "^not detached: nothing done0$"
+expect "UNINSTALL COMPONENT is refused while another session holds the guard's services (3540)" "$(sql "UNINSTALL COMPONENT 'file://component_mcp_guard'")" "ERROR 3540 "
+expect "refused uninstall: the guard is still loaded and mcp.detached says it enforces nothing" "$(fu_detached)" "^1 mcp.detached ON $"
+expect "refused uninstall: the error log says so" "$(($(fu_logged 'mcp_guard: UNINSTALL COMPONENT: the server has taken the guard off its event channels') - fu_before))" "^1$"
+expect "refused uninstall: INSTALL COMPONENT does not bring it back (3529)" "$(sql "INSTALL COMPONENT 'file://component_mcp_guard'")" "ERROR 3529 "
+# Detached. M connects now, with an MCP account: the guard gets no connection event for it,
+# and nothing restricts it. It stays connected through the re-attach.
+fu_mdir=$(mktemp -d)
+(
+	mkfifo "$fu_mdir/in"
+	docker exec -i "$CNAME" mysql --default-character-set=utf8mb4 --unbuffered --force -h127.0.0.1 -umcp -p"${MCP_PASS}" -N <"$fu_mdir/in" >"$fu_mdir/out" 2>&1 &
+	exec 4>"$fu_mdir/in"
+	printf "INSERT INTO d1.t VALUES (8); SELECT 'm wrote';\n" >&4
+	for _ in $(seq 1 240); do [ -e "$fu_mdir/go" ] && break; sleep 0.25; done
+	printf "INSERT INTO d1.t VALUES (8); SELECT 'm wrote again';\n" >&4
+	exec 4>&-
+	wait
+) &
+fu_mpid=$!
+for _ in $(seq 1 40); do grep -q 'm wrote' "$fu_mdir/out" 2>/dev/null && break; sleep 0.25; done
+expect "detached: an MCP session that connects now is not restricted" "$(grep -v 'Using a password' "$fu_mdir/out" | tr '\n' ' ')" "^m wrote $"
+# Who may re-attach: MCP_ADMIN and what SET GLOBAL needs, checked by the function itself (a
+# detached guard is shown no SET either). An MCP account has no MCP_ADMIN by definition.
+sql "CREATE USER fu_sva@'%' IDENTIFIED BY 'fusvapass1'; GRANT SYSTEM_VARIABLES_ADMIN ON *.* TO fu_sva@'%';
+CREATE USER fu_adm@'%' IDENTIFIED BY 'fuadmpass1'; GRANT MCP_ADMIN ON *.* TO fu_adm@'%'" >/dev/null
+expect "detached: an MCP account cannot re-attach (1227)" "$(mcp "SELECT mcp_guard_reattach()")" "ERROR 1227 .*MCP_ADMIN"
+expect "detached: SYSTEM_VARIABLES_ADMIN without MCP_ADMIN cannot re-attach (1227)" "$(as fu_sva fusvapass1 "SELECT mcp_guard_reattach()")" "ERROR 1227 .*MCP_ADMIN"
+expect "detached: MCP_ADMIN without SYSTEM_VARIABLES_ADMIN cannot re-attach (1227)" "$(as fu_adm fuadmpass1 "SELECT mcp_guard_reattach()")" "ERROR 1227 .*SUPER or SYSTEM_VARIABLES_ADMIN"
+expect "detached: not in a SET, and not with an argument; none of these re-attached" "$(sql "SET @fu = mcp_guard_reattach()" | cut -c1-110)|$(sql "SELECT mcp_guard_reattach(1)" | cut -c1-20)|$(fu_detached)" "^ERROR 3200 .*call it in a SELECT statement of its own\|ERROR 1123 [^|]*\|1 mcp.detached ON $"
+# Nor through a stored function, in a SELECT or as the value of a SET of a component's
+# variable (the lock the function must stay away from). The server crashes when a
+# component asks for the statement type inside a stored function's RETURN, which an
+# earlier version of the function did.
+sql "CREATE FUNCTION d1.fu_wrap() RETURNS VARCHAR(255) NO SQL RETURN mcp_guard_reattach()" >/dev/null
+expect "detached: not through a stored function, in a SELECT or in a SET; the server is up and nothing re-attached" "$(sql "SELECT d1.fu_wrap()" | cut -c1-10)|$(sql "SET GLOBAL mcp.max_execution_time_ms = LENGTH(d1.fu_wrap())" | cut -c1-10)|$(sql "DO mcp_guard_reattach()" | cut -c1-10)|$(sql "SELECT @@global.mcp.max_execution_time_ms")|$(fu_detached)" "^ERROR 3200\|ERROR 3200\|ERROR 3200\|0\|1 mcp.detached ON $"
+sql "DROP FUNCTION d1.fu_wrap" >/dev/null
+sql "DROP USER fu_sva@'%', fu_adm@'%'" >/dev/null
+# The re-attach, with X still connected.
+expect "SELECT mcp_guard_reattach() re-attaches the guard" "$(fu_reattach)" "^re-attached$"
+fu_enforcing "re-attached: an MCP write is refused again, mcp.statements_total advances, mcp.detached is OFF"
+expect "re-attached: the error log says who did it" "$(fu_logged "$fu_reattached")" "^1$"
+: >"$fu_mdir/go"
+wait "$fu_mpid"
+denied "re-attached: the MCP session that connected while the guard was detached is restricted at its next statement" "$(grep -v 'Using a password' "$fu_mdir/out" | tr '\n' ' ')" "mcp.read_only"
+rm -rf "$fu_mdir"
+sql "SET GLOBAL mcp.max_execution_time_ms = 1000" >/dev/null
+start=$(date +%s); fu_killed=$(mcp "DO SLEEP(5)"); took=$(($(date +%s) - start))
+if [ "$took" -le 3 ] && { [ -z "$fu_killed" ] || printf '%s' "$fu_killed" | grep -Eq '^ERROR (1317|3024) '; }; then ok "re-attached: the watchdog kills again (${took}s)"; else bad "re-attached: the watchdog kills again" "took ${took}s out='$fu_killed'"; fi
+sql "SET GLOBAL mcp.max_execution_time_ms = 0" >/dev/null
+expect "re-attached: an MCP account cannot call the function (1227), and a second call does nothing" "$(mcp "SELECT mcp_guard_reattach()" | cut -c1-10)|$(fu_reattach)|$(fu_logged "$fu_reattached")" "^ERROR 1227\|not detached: nothing done\|1$"
+# A second refusal, then A's failure: two unload notifications for one re-attach.
+expect "re-attached: UNINSTALL COMPONENT is refused again while X is connected (3540)" "$(sql "UNINSTALL COMPONENT 'file://component_mcp_guard'")$(fu_detached)" "ERROR 3540 .*1 mcp.detached ON $"
+exec 3>&-
+wait "$fu_pid"
+rm -rf "$fu_dir"
+fu_dir=$(mktemp -d)
+fu_client "$fu_dir" "BEGIN; SELECT COUNT(*) FROM performance_schema.mcp_tool_calls;" || bad "failed uninstall: session A with the metadata lock" "did not get ready"
+expect "UNINSTALL COMPONENT fails in the guard's deinit when mcp_tool_calls cannot be dropped (1205)" "$(sql "SET lock_wait_timeout = 1; UNINSTALL COMPONENT 'file://component_mcp_guard'")" "ERROR 1205 "
+expect "failed deinit: the guard is still loaded and mcp.detached says it enforces nothing" "$(fu_detached)" "^1 mcp.detached ON $"
+expect "failed deinit: the error log says what failed and what to do" "$(fu_logged 'mcp_guard: the unload failed: performance_schema.mcp_tool_calls could not be dropped')" "^1$"
+# The server leaves the table half dropped (reading it fails with error 1146 until a drop
+# succeeds); nothing the guard enforces with is undone.
+expect "failed deinit (1205): variables and function are in place, mcp_tool_calls cannot be read, and the log names the function" "$(sql "SELECT COUNT(*) FROM performance_schema.global_variables WHERE VARIABLE_NAME IN ('mcp.enabled', 'mcp.read_only', 'mcp.allowed_schemas'); SELECT COUNT(*) FROM performance_schema.user_defined_functions WHERE UDF_NAME = 'mcp_guard_reattach'" | tr '\n' ' ')$(sql "SELECT COUNT(*) FROM performance_schema.mcp_tool_calls" | cut -c1-10)$(fu_logged 'could not be dropped (it cannot be read until the guard has been uninstalled and installed again). The guard stays loaded.*Run SELECT mcp_guard_reattach()')" "^3 1 ERROR 11461$"
+expect "failed deinit (1205): SELECT mcp_guard_reattach() re-attaches the guard, A still connected" "$(fu_reattach)" "^re-attached$"
+fu_enforcing "failed deinit (1205): the re-attached guard enforces"
+exec 3>&-
+wait "$fu_pid"
+rm -rf "$fu_dir"
+expect "re-attached: UNINSTALL COMPONENT goes through with no session in its way" "$(sql "UNINSTALL COMPONENT 'file://component_mcp_guard'")" "^$"
+expect "re-attached, uninstalled: nothing of the guard is left" "$(sql "SELECT COUNT(*) FROM mysql.component WHERE component_urn = 'file://component_mcp_guard'; SELECT COUNT(*) FROM performance_schema.user_defined_functions WHERE UDF_NAME = 'mcp_guard_reattach'; SHOW VARIABLES LIKE 'mcp.%'; SHOW STATUS LIKE 'mcp.%'" | tr '\n' ' ')" "^0 0 $"
+expect "re-attached, uninstalled: INSTALL COMPONENT after that, and mcp_tool_calls can be read again" "$(sql "INSTALL COMPONENT 'file://component_mcp_guard'; SELECT COUNT(*) FROM performance_schema.mcp_tool_calls")" "^0$"
+fu_enforcing "re-attached, uninstalled: the reinstalled guard enforces"
+# While the guard was detached it saw no connection event, so a connection that changed
+# its account then (COM_CHANGE_USER, as a pool does) is still marked with what it was.
+# The re-attach makes every session's mark void: "pool" ran a statement as root (not an
+# MCP session; it also makes the UNINSTALL fail), becomes mcp while the guard is
+# detached, and is restricted at its first statement after the re-attach.
+fu_pool=$(docker run --rm -e MCP_TEST_PWD="$MCP_PASS" --network "container:$CNAME" python:3.12-slim sh -c "pip install -q --disable-pip-version-check --root-user-action=ignore mysql-connector-python==26.7.0 >/dev/null 2>&1 && python -c \"
+import os, mysql.connector
+def conn(): return mysql.connector.connect(host='127.0.0.1', user='root', password='testpass', use_pure=True, autocommit=True)
+def run(c, q):
+    cur = c.cursor()
+    try:
+        cur.execute(q)
+        rows = cur.fetchall() if cur.with_rows else []
+        v = rows[0][0] if rows else 'ok'
+        return v.decode() if isinstance(v, (bytes, bytearray)) else str(v)
+    except mysql.connector.Error as e:
+        return '%d%s' % (e.errno, ':mcp.read_only' if 'mcp.read_only' in e.msg else '')
+    finally:
+        cur.close()
+pool, adm = conn(), conn()
+out = [run(pool, 'SELECT 1')]
+out.append(run(adm, 'UNINSTALL COMPONENT \\\"file://component_mcp_guard\\\"'))
+pool.cmd_change_user('mcp', os.environ['MCP_TEST_PWD'])
+out.append(run(pool, 'INSERT INTO d1.t VALUES (8)'))
+out.append(run(adm, 'SELECT mcp_guard_reattach()'))
+out.append(run(pool, 'INSERT INTO d1.t VALUES (8)'))
+print(*out)
+\"" 2>&1 | tail -1)
+expect "re-attached: a connection that became an MCP account's while the guard was detached is restricted" "$fu_pool" "^1 3540 ok re-attached 1290:mcp.read_only$"
+sql "DELETE FROM d1.t WHERE i = 8" >/dev/null
+# Whose privileges classify a session. Inside a SQL SECURITY DEFINER routine the server
+# shows a component the definer's privileges, not the session's, and a re-attach comes
+# at any moment: classified from what is in effect at the next thing the guard saw, an
+# MCP session inside a routine of root's became "not MCP" for good, and root's session
+# inside a routine of an MCP account's was refused its statements. R (an MCP session
+# from before the detach), N (one that connects while the guard is detached) and A
+# (root's) are each inside such a routine, between two of its statements, when the
+# re-attach comes. S, an MCP session too, idles through it, with a statement it
+# prepared after running under latin1: its character-set history is part of what the
+# guard keeps of an MCP session, so the non-ASCII parameter is still refused.
+# A scheduled event has no connection and no command: its thread is classified at its
+# first statement, by the definer it runs as.
+sql "GRANT EVENT ON d1.* TO mcp@'%'; CREATE DEFINER=mcp@'%' EVENT d1.fd_ev ON SCHEDULE EVERY 1 SECOND DO INSERT INTO d1.t VALUES (4)" >/dev/null
+for _ in $(seq 1 24); do [ "$(fu_logged 'Event Scheduler: \[mcp@%\]\[d1.fd_ev\].*mcp.read_only')" -gt 0 ] && break; sleep 0.25; done
+expect "a scheduled event whose definer is an MCP account is restricted" "$(sql "DROP EVENT d1.fd_ev; REVOKE EVENT ON d1.* FROM mcp@'%'; SELECT COUNT(*) FROM d1.t WHERE i = 4")$(fu_logged 'Event Scheduler: \[mcp@%\]\[d1.fd_ev\].*mcp.read_only' | sed 's/^[1-9][0-9]*$/ logged/')" "^0 logged$"
+printf 'DELIMITER $$\nCREATE DEFINER=root@`%%` PROCEDURE mysql_mcp.zz_guard_test_def() SQL SECURITY DEFINER BEGIN SELECT COUNT(*) INTO @zz_n FROM d1.t; DO SLEEP(3); SELECT COUNT(*) INTO @zz_n FROM d1.t; END$$\nCREATE DEFINER=mcp@`%%` PROCEDURE mysql_mcp.zz_guard_test_mdef() SQL SECURITY DEFINER BEGIN SELECT COUNT(*) INTO @zz_n FROM d1.t; DO SLEEP(3); INSERT INTO d1.t VALUES (3); END$$\n' |
+	docker exec -i "$CNAME" mysql -h127.0.0.1 -uroot -ptestpass >/dev/null 2>&1
+fd_dir=$(mktemp -d)
+# fd_session NAME USER PASSWORD: a session that runs what is written to $fd_dir/NAME.in.
+fd_session() {
+	mkfifo "$fd_dir/$1.in"
+	docker exec -i "$CNAME" mysql --default-character-set=utf8mb4 --unbuffered --force -h127.0.0.1 -u"$2" -p"$3" -N <"$fd_dir/$1.in" >"$fd_dir/$1.out" 2>&1 &
+}
+fd_wait() { for _ in $(seq 1 60); do grep -q "$2" "$fd_dir/$1.out" 2>/dev/null && return 0; sleep 0.25; done; return 1; }
+fd_out() { grep -v 'Using a password' "$fd_dir/$1.out" | tr '\n' ' '; }
+fd_session r mcp "$MCP_PASS"; fd_pids=$!; exec 5>"$fd_dir/r.in"
+fd_session s mcp "$MCP_PASS"; fd_pids="$fd_pids $!"; exec 6>"$fd_dir/s.in"
+fd_session a root testpass; fd_pids="$fd_pids $!"; exec 7>"$fd_dir/a.in"
+printf "SELECT 'r ready';\n" >&5
+printf "SET NAMES latin1; SET NAMES utf8mb4; SET @v = '%s'; PREPARE s FROM 'SELECT CHAR_LENGTH(?)'; SELECT 's ready';\n" "$u_e" >&6
+printf "SELECT 'a ready';\n" >&7
+fd_wait r 'r ready'; fd_wait s 's ready'; fd_wait a 'a ready'
+fd_un=$(sql "UNINSTALL COMPONENT 'file://component_mcp_guard'" | cut -c1-10)   # 3540: detached
+fd_session n mcp "$MCP_PASS"; fd_pids="$fd_pids $!"; exec 8>"$fd_dir/n.in"
+printf "CALL mysql_mcp.zz_guard_test_def(); INSERT INTO d1.t VALUES (8); SELECT 'r done';\n" >&5
+printf "CALL mysql_mcp.zz_guard_test_def(); INSERT INTO d1.t VALUES (8); SELECT 'n done';\n" >&8
+printf "CALL mysql_mcp.zz_guard_test_mdef(); INSERT INTO d1.t VALUES (9); SELECT 'a done';\n" >&7
+fd_asleep() { sql "SELECT COUNT(*) FROM performance_schema.processlist WHERE STATE = 'User sleep'"; }
+for _ in $(seq 1 40); do [ "$(fd_asleep)" = 3 ] && break; sleep 0.1; done
+expect "detached, and re-attached while three sessions are inside SQL SECURITY DEFINER routines" "$fd_un|$(fd_asleep)|$(fu_reattach)" "^ERROR 3540\|3\|re-attached$"
+printf "EXECUTE s USING @v; SELECT 's done';\n" >&6
+exec 5>&- 6>&- 7>&- 8>&-
+# shellcheck disable=SC2086
+wait $fd_pids
+fd_refused='ERROR 1290 [^E]*mcp\.read_only[^E]*'
+expect "re-attached: an MCP session that was inside a routine of a definer that is not MCP is still restricted" "$(fd_out r)" "^r ready ${fd_refused}r done $"
+expect "re-attached: an MCP session that connected while detached and was inside such a routine is restricted at its next statement" "$(fd_out n)" "^${fd_refused}n done $"
+expect "re-attached: an administrator's session that was inside a routine whose definer is an MCP account is not restricted" "$(fd_out a)|$(sql "SELECT GROUP_CONCAT(i ORDER BY i) FROM d1.t WHERE i IN (3, 8, 9)")" "^a ready a done \|3,9$"
+expect "re-attached: an MCP session keeps its character-set history, and what it prepared before is still refused non-ASCII text" "$(fd_out s)" "^s ready ${fd_refused}s done $"
+rm -rf "$fd_dir"
+sql "DELETE FROM d1.t WHERE i IN (3, 8, 9); DROP PROCEDURE mysql_mcp.zz_guard_test_def; DROP PROCEDURE mysql_mcp.zz_guard_test_mdef" >/dev/null
+# The other steps of the deinit fail only when the server refuses an unregistration,
+# which it does not do on request: mcp.test_fail_deinit (guard test builds only) makes
+# the next deinit fail at one step, as if it had. 2: a system variable; 3: the session
+# slot (the variables are gone too, the watchdog still runs); 4: the status variables
+# (everything else is gone). After each of these the function and the table are gone,
+# so there is no re-attach: UNINSTALL COMPONENT again, then INSTALL COMPONENT. 1: the
+# library cannot be pinned for a watchdog thread that is inside a blocked kill (DO
+# SLEEP(1.5) passes the 1 s floor, its kill is held for 8 s, and the UNINSTALL comes
+# while it is): the deinit gives up after its 2 s wait with everything in place, so the
+# guard can be re-attached, and the UNINSTALL after that finds the kill done.
+if has_test_hook test_fail_deinit; then
+	for fu_step in 2 3 4 1; do
+		case $fu_step in
+			1) fu_what="a watchdog kill session has not returned and the library could not be pinned" ;;
+			2) fu_what="a system variable could not be unregistered" ;;
+			3) fu_what="the session slot could not be unregistered" ;;
+			4) fu_what="the status variables could not be unregistered" ;;
+		esac
+		fu_before=$(fu_logged "mcp_guard: the unload failed: $fu_what. The guard stays loaded")
+		if [ "$fu_step" = 1 ]; then
+			sql "SET GLOBAL mcp.max_execution_time_ms = 1000; SET GLOBAL mcp.test_kill_delay_ms = 8000" >/dev/null
+			mcp "DO SLEEP(1.5)" >/dev/null 2>&1
+		fi
+		expect "deinit fails at step $fu_step: UNINSTALL COMPONENT fails (3538)" "$(sql "SET GLOBAL mcp.test_fail_deinit = $fu_step; UNINSTALL COMPONENT 'file://component_mcp_guard'")" "ERROR 3538 "
+		fu_after=$(fu_logged "mcp_guard: the unload failed: $fu_what. The guard stays loaded")
+		expect "deinit fails at step $fu_step: still loaded, mcp.detached is ON and the error log says what failed" "$(fu_detached)log+$((fu_after - fu_before))" "^1 mcp.detached ON log\+1$"
+		if [ "$fu_step" = 1 ]; then
+			sql "SET GLOBAL mcp.test_kill_delay_ms = 0" >/dev/null
+			expect "deinit fails at step 1: SELECT mcp_guard_reattach() re-attaches the guard" "$(fu_reattach)" "^re-attached$"
+			fu_enforcing "deinit fails at step 1: the re-attached guard enforces"
+			sleep 7   # the blocked kill has returned
+		else
+			expect "deinit fails at step $fu_step: the function is gone with what was unloaded, and the log says to uninstall again" "$(sql "SELECT COUNT(*) FROM performance_schema.user_defined_functions WHERE UDF_NAME = 'mcp_guard_reattach'")$(sql "SELECT mcp_guard_reattach()" | cut -c1-10)$(fu_logged "the unload failed: $fu_what. The guard stays loaded.*Run SELECT mcp_guard_reattach()")" "^0ERROR 1(046|305)0$"
+		fi
+		expect "deinit fails at step $fu_step: UNINSTALL COMPONENT again, then INSTALL COMPONENT" "$(sql "UNINSTALL COMPONENT 'file://component_mcp_guard'; INSTALL COMPONENT 'file://component_mcp_guard'")" "^$"
+		fu_enforcing "deinit fails at step $fu_step: the reinstalled guard enforces"
+	done
+else
+	skip "forced deinit failures (21 checks)" "guard built without MCP_GUARD_TEST_HOOKS: mcp.test_fail_deinit does not exist"
+fi
+# An UNINSTALL COMPONENT that comes into a re-attach. mcp.test_reattach_delay_ms (guard test
+# builds only) holds the function for 3 s once it has found the guard detached. The server
+# does not unregister a function that a statement is executing, so the deinit fails at its
+# first step, with nothing undone; the re-attach sees that an unload began under it and
+# reports mcp.detached still ON; the next one, with nothing in its way, re-attaches.
+if has_test_hook test_reattach_delay_ms; then
+	fu_dir=$(mktemp -d)
+	fu_client "$fu_dir" "" || bad "uninstall into a re-attach: idle session X" "did not get ready"
+	sql "UNINSTALL COMPONENT 'file://component_mcp_guard'" >/dev/null   # 3540: detached
+	exec 3>&-
+	wait "$fu_pid"
+	sql "SET GLOBAL mcp.test_reattach_delay_ms = 3000" >/dev/null
+	fu_reattach >"$fu_dir/reattach" 2>&1 &
+	fu_rpid=$!
+	for _ in $(seq 1 40); do [ "$(sql "SELECT COUNT(*) FROM performance_schema.processlist WHERE INFO = 'SELECT mcp_guard_reattach()'")" = 1 ] && break; sleep 0.1; done
+	expect "an UNINSTALL COMPONENT that comes into a re-attach fails in deinit (3538), the function being in use" "$(sql "UNINSTALL COMPONENT 'file://component_mcp_guard'" | cut -c1-10)$(fu_logged 'mcp_guard: the unload failed: the function mcp_guard_reattach() is in use (a statement that calls it is running). The guard stays loaded.*Run SELECT mcp_guard_reattach()')" "^ERROR 35381$"
+	wait "$fu_rpid"
+	expect "the re-attach it came into says so, and mcp.detached is still ON" "$(cat "$fu_dir/reattach")$(fu_detached)" "^ERROR 3200 .*an UNINSTALL COMPONENT of the guard began meanwhile; mcp.detached is still ON.*1 mcp.detached ON $"
+	rm -rf "$fu_dir"
+	expect "the next SELECT mcp_guard_reattach() re-attaches the guard" "$(sql "SET GLOBAL mcp.test_reattach_delay_ms = 0; SELECT mcp_guard_reattach()")" "^re-attached$"
+	fu_enforcing "after an UNINSTALL COMPONENT into a re-attach: the guard enforces"
+else
+	skip "an UNINSTALL COMPONENT that comes into a re-attach (4 checks)" "guard built without MCP_GUARD_TEST_HOOKS: mcp.test_reattach_delay_ms does not exist"
 fi
 
 # --- lower_case_table_names = 1: allowed_schemas compares case-insensitively ---------------------

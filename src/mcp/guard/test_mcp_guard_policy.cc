@@ -257,6 +257,26 @@ int main() {
     ++failures;
   }
 
+  // A late KILL: refused while it executes, and when it has arrived on this statement;
+  // a KILL that has returned and left no flag was discarded by the server.
+  {
+    const char *executing = late_kill_refusal(true, false);
+    const char *arrived = late_kill_refusal(false, true);
+    if (executing == nullptr || std::strstr(executing, "has not returned yet") == nullptr ||
+        late_kill_refusal(true, true) != executing) {
+      std::printf("FAIL late KILL: a KILL that is executing refuses, whatever the flag\n");
+      ++failures;
+    }
+    if (arrived == nullptr || std::strstr(arrived, "arrived as this statement started") == nullptr) {
+      std::printf("FAIL late KILL: a KILL that arrived on this statement refuses\n");
+      ++failures;
+    }
+    if (late_kill_refusal(false, false) != nullptr) {
+      std::printf("FAIL late KILL: a KILL the server discarded refuses nothing\n");
+      ++failures;
+    }
+  }
+
   // Error log redaction.
   {
     const char *q = "SELECT 'token=secret', \"pw\" FROM `t`\nWHERE a = 'it''s'";
@@ -2014,6 +2034,79 @@ int main() {
   }
 
 
+  // ----- Issue 22: the SET_VAR name check re-read the hint body once per SET_VAR ---------
+  {
+    // The decisions the single pass must keep, under a floor of 1000.
+    struct HintCase {
+      const char *sql;
+      bool denied;
+    };
+    const HintCase hint_cases[] = {
+        // A name with a byte >= 0x80, wherever its SET_VAR stands in the hint.
+        {"SELECT /*+ SET_VAR(a=1) SET_VAR(b=2) SET_VAR(max_\xc3\xa9xecution_time=5) */ 1", true},
+        {"SELECT /*+ SET_VAR(max_\xc3\xa9xecution_time=5) SET_VAR(a=1) */ 1", true},
+        {"SELECT /*+ SET_VAR(a='x=y') SET_VAR(max_\xc3\xa9xecution_time=5) */ 1", true},
+        {"SELECT /*+ SET_VAR\n(\n max_\xc3\xa9xecution_time\n=\n5) */ 1", true},
+        {"SELECT /*+ SET_VAR \t( ` max_\xc3\xa9xecution_time ` = 5) */ 1", true},
+        {"SELECT /*+ MAX_EXECUTION_TIME(500) SET_VAR(max_\xc3\xa9xecution_time=5) */ 1", true},
+        {"SELECT /*+ SET_VAR(a=1) MAX_EXECUTION_TIME(500) SET_VAR(\xc3\xa9=5) */ 1", true},
+        // In a second hint, after one that has a SET_VAR with no '='.
+        {"SELECT /*+ SET_VAR(a) */ 1 FROM (SELECT /*+ SET_VAR(\xc3\xa9=5) */ 1) d", true},
+        {"SELECT /*+ SET_VAR(a=1) */ 1 FROM (SELECT /*+ SET_VAR(\xc3\xa9=5) */ 1) d", true},
+        // A SET_VAR inside the name span of another has the same '='.
+        {"SELECT /*+ SET_VAR SET_VAR SET_VAR(\xc3\xa9=5) */ 1", true},
+        {"SELECT /*+ SET_VAR(SET_VAR(a=1) SET_VAR(\xc3\xa9=5) */ 1", true},
+        // No '=' up to the end of the hint: the rest of the body is the name span.
+        {"SELECT /*+ SET_VAR(a) BKA(t\xc3\xa9) */ 1", true},
+        {"SELECT /*+ SET_VAR SET_VAR SET_VAR \xc3\xa9 */ 1", true},
+        {"SELECT /*+ SET_VAR(a=1) SET_VAR \xc3\xa9 */ 1", true},
+        {"SELECT /*+ SET_VAR \xc3\xa9", true},
+        {"SELECT '/*+ SET_VAR \xc3\xa9 */'", true},  // hint-like text in a string, as before
+        // Allowed: such a byte only in a value, in front of every SET_VAR, or outside hints.
+        {"SELECT /*+ SET_VAR(sort_buffer_size=262144) */ '\xc3\xa9'", false},
+        {"SELECT /*+ SET_VAR(sql_mode='\xc3\xa9') SET_VAR(sort_buffer_size=262144) */ 1", false},
+        {"SELECT /*+ SET_VAR(a=1) SET_VAR(sql_mode='\xc3\xa9') SET_VAR(b=2) */ 1", false},
+        {"SELECT /*+ SET_VAR(a=1) BKA(t\xc3\xa9) */ 1", false},
+        {"SELECT /*+ BKA(t\xc3\xa9) SET_VAR(a=1) */ 1", false},
+        {"SELECT /*+ SET_VAR(a) */ '\xc3\xa9'", false},
+        {"SELECT /*+ SET_VAR SET_VAR SET_VAR */ '\xc3\xa9' /* SET_VAR \xc3\xa9 */", false},
+        {"SELECT /*+ SET_VAR(a=1) */ c\xc3\xa9 FROM t /*+ SET_VAR(b=\xc3\xa9) */", false},
+        {"SELECT /*+ MAX_EXECUTION_TIME(500) SET_VAR(a='\xc3\xa9') */ 1", false},
+    };
+    for (const HintCase &c : hint_cases) {
+      const bool denied = time_limit_violation("select", c.sql, std::strlen(c.sql), 1000, 80411) != nullptr;
+      if (denied != c.denied) {
+        std::printf("FAIL SET_VAR name %-60s want %s\n", c.sql, c.denied ? "deny" : "allow");
+        ++failures;
+      }
+    }
+    // Cost: the reported statement, "SET_VAR " repeated with no '=', at the size cap, as
+    // text in a string and as a hint; and the same with the one byte at the end that
+    // decides it. Each SET_VAR made the old loop read to the end of the body: 1.7 s for
+    // 256 KiB with optimisation, and four times that for each doubling.
+    for (const char *open : {"SELECT '/*+ ", "SELECT /*+ "}) {
+      for (const char *last : {"", "\xc3\xa9"}) {
+        const std::string close = std::string(last) + (open[7] == '\'' ? "*/'" : "*/ 1");
+        std::string q = open;
+        while (q.size() + 8 + close.size() <= kMaxScannedStatementBytes) q += "SET_VAR ";
+        q += close;
+        const bool want = *last != '\0';
+        const auto t0 = std::chrono::steady_clock::now();
+        const bool denied = time_limit_violation("select", q.data(), q.size(), 1000, 80411) != nullptr;
+        const long ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now() - t0).count();
+        // Measured at about 20 ms without optimisation; the old loop needed minutes.
+        if (denied != want || ms > 15000) {
+          std::printf("FAIL SET_VAR scan cost: %zu bytes, %ld ms, denied=%d want %d\n", q.size(), ms,
+                      denied ? 1 : 0, want ? 1 : 0);
+          ++failures;
+        } else {
+          std::printf("ok SET_VAR scan cost: %zu bytes, %ld ms\n", q.size(), ms);
+        }
+      }
+    }
+  }
+
   // ----- Seventh review of PR 19: a performance_schema without a "." ---------------------
   {
     const auto expect_p = [](const char *cmd, const char *sql, bool want) {
@@ -2112,6 +2205,17 @@ int main() {
       std::printf("FAIL takes_bare_schema_name\n");
       ++failures;
     }
+  }
+
+  // The statuses after which the server runs a prepared statement again inside its
+  // EXECUTE. Only the first can be produced on a community server (the lifecycle test
+  // does); the other two need a secondary engine, which the official images do not have.
+  if (!execution_is_run_again(1615) || !execution_is_run_again(13359) ||
+      !execution_is_run_again(13775) || execution_is_run_again(0) ||
+      execution_is_run_again(1317) || execution_is_run_again(3024) ||
+      execution_is_run_again(1290) || execution_is_run_again(13360)) {
+    std::printf("FAIL execution_is_run_again\n");
+    ++failures;
   }
 
   std::printf("%s (%d failures)\n", failures ? "FAILED" : "ok", failures);

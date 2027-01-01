@@ -889,12 +889,22 @@ inline bool hint_raises_time_limit(const char *s, size_t n, unsigned long long f
       if (after >= body.size() || (body[after] != ')' && body[after] != ',')) return true;
       k = e;
     }
+    // One forward pass, so that the cost is linear in the body: after the name span
+    // [k, eq) of one SET_VAR the search goes on from eq, not from k. A SET_VAR that
+    // starts inside that span ends inside it too ("SET_VAR" has no '='), its first '='
+    // is the same eq, and its name span is the tail of the one just checked, so it
+    // cannot decide differently. Without an '=' up to the end of the body the span is
+    // the rest of the body (an unfinished or malformed SET_VAR is refused on any such
+    // byte after it), and every later SET_VAR lies inside it: nothing is left to search.
+    // Searching again from k re-read the body once per SET_VAR: 32,768 of them without
+    // an '=' in a 256 KiB statement took 1.7 s, before the watchdog knows the statement.
     k = 0;
     while ((k = body.find("SET_VAR", k)) != std::string::npos) {
       k += std::strlen("SET_VAR");
-      size_t eq = body.find('=', k);
-      if (eq == std::string::npos) eq = body.size();
-      if (has_non_ascii_bytes(body.data() + k, eq - k)) return true;
+      const size_t eq = body.find('=', k);
+      const size_t stop = eq == std::string::npos ? body.size() : eq;
+      if (has_non_ascii_bytes(body.data() + k, stop - k)) return true;
+      k = stop;
     }
     if (end == std::string::npos) break;
     pos = end + 2;
@@ -921,6 +931,25 @@ inline const char *time_limit_violation(std::string_view cmd, const char *query,
   if (floor == 0) return nullptr;
   if (cmd != "set_option") return time_limit_violation(cmd, query, len, floor, Readings{});
   return time_limit_violation(cmd, query, len, floor, read_statement(query, len, server_version));
+}
+
+// ----- Late KILL -----------------------------------------------------------------------
+
+// Why a statement is refused when it starts after an earlier statement of its session
+// ended with that statement's KILL QUERY still executing (StatementWatchdog::remove()
+// returned false), or nullptr when it may run. executing: that KILL has not returned, so
+// it can still arrive, during this statement. pending: it has returned and the session's
+// KILL QUERY flag is set: it arrived after the server last cleared the flag (at the
+// start of this command, or at the end of the previous statement of the same packet)
+// and would interrupt this statement, which is within its own time.
+inline const char *late_kill_refusal(bool executing, bool pending) {
+  if (executing)
+    return "the KILL QUERY of an earlier statement of this session, which ran past the "
+           "limit, has not returned yet; try again";
+  if (pending)
+    return "the KILL QUERY of an earlier statement of this session, which ran past the "
+           "limit, arrived as this statement started; try again";
+  return nullptr;
 }
 
 // ----- Error log -----------------------------------------------------------------------
@@ -1275,6 +1304,16 @@ inline const char *table_violation(const TablePolicy &p, std::string_view db, st
     return "mcp.allowed_schemas";
   }
   return nullptr;
+}
+
+// The errors a prepared statement's execution ends with when its EXECUTE is about to run
+// it again (sql_prepare.cc Prepared_statement::execute_loop, the same on 8.4.11 and
+// 26.10.0): ER_NEED_REPREPARE, after a table it uses was changed (up to three times), and
+// the two that move it between the primary and a secondary engine,
+// ER_PREPARE_FOR_SECONDARY_ENGINE and ER_PREPARE_FOR_PRIMARY_ENGINE. Each execution
+// raises its own top-level start and end, the end with that error as its status.
+inline bool execution_is_run_again(int status) {
+  return status == 1615 || status == 13359 || status == 13775;
 }
 
 }  // namespace mcp_guard

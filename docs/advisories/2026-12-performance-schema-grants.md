@@ -1,9 +1,9 @@
 # Advisory 2026-12: `performance_schema` grants expose other sessions to MCP accounts
 
-- **Published:** 2026-12-22
+- **Published:** 2026-12-22. **Updated:** 2026-12-30 (the same data is readable through `sys` views; see [Through `sys`](#through-sys)).
 - **Affects:** `component_mcp_guard` 1.0.0 and the 1.0.0 release candidates, including the `ghcr.io/askdba/mysql-mcp` images, when an MCP account can read `performance_schema` through a grant (direct, global or through a role).
 - **Severity:** medium (information disclosure). Default deployments, whose MCP accounts hold no `performance_schema` grant, are not affected.
-- **Fix:** a configuration change (below), which no component change is needed for. From 1.1.0 the guard also refuses direct reads of these tables by default ([#19](https://github.com/askdba/mysql-mcp-components/pull/19)); a view over them is still governed by grants alone, so the configuration change stays necessary.
+- **Fix:** a configuration change (below). No component change is needed for it. From 1.1.0 the guard also refuses direct reads of these tables, and of `sys`, by default ([#19](https://github.com/askdba/mysql-mcp-components/pull/19)); a view over them is still governed by grants alone, so the configuration change stays necessary.
 
 ## Summary
 
@@ -18,6 +18,12 @@ Several `performance_schema` tables show other sessions' data to any account tha
 - `data_locks` (`LOCK_DATA`): key values of locked rows.
 
 Statement text can contain literals from any schema, including values the account's `mcp.allowed_schemas` excludes, and secrets that applications pass in SQL. `performance_schema.processlist` is not affected: it shows other accounts' sessions only with `PROCESS`.
+
+### Through `sys`
+
+`mcp.deny_system_schemas` does not keep an affected account out of the `sys` views over these tables. In 1.0.0 the option acts on the base tables a statement reads, and Performance Schema tables are not reported to the guard, so a `sys` view that reads only those is not refused: of `sys`, 1.0.0 refuses only what reads a base table there (`sys.sys_config`). With `mcp.deny_system_schemas` on, an MCP account holding `SELECT` on `sys.*` and on `performance_schema.*` read another account's running statement, literals included, from `sys.x$processlist` and `sys.x$session`; so did an account whose only data grant was a global `SELECT ON *.*`, which the guard at the same time refused `mysql.user` (8.4.13 and 26.10.0 images).
+
+This is the exposure above, not a second one. Every view, function and procedure in `sys` is `SQL SECURITY INVOKER`, so it reads `performance_schema` with the account's own grants: with `SELECT` on `sys.*` and no `performance_schema` grant, the same views were refused (errors 1143 and 1356), and they were refused again once the `performance_schema` grant was revoked. The check and the remediation below therefore cover it. For the account with both `SELECT` grants, `sys.processlist` and `sys.session` failed (error 1356) where their `x$` forms did not: they also call `sys` functions, on which it had no `EXECUTE`. That is not a protection.
 
 ## Who is exposed
 
@@ -36,7 +42,7 @@ The account is affected if the grants include `SELECT` (or `ALL PRIVILEGES`) `ON
 
 - Revoke each grant found above at the scope it was granted at, from the account or from the role that carries it: `REVOKE SELECT ON performance_schema.* FROM 'mcp'@'%';` for the schema, `REVOKE SELECT ON performance_schema.threads FROM 'mcp'@'%';` for a table (and likewise for column grants), the same pattern for a wildcard database grant. For a global `SELECT ON *.*`, replace it with grants on the schemas the account needs, or, with `partial_revokes` on, add `REVOKE SELECT ON performance_schema.* FROM 'mcp'@'%';`. An account whose global grant a partial revoke already restricts this way needs no change.
 - Then end the account's existing connections (`KILL CONNECTION` for each of its sessions, or restart the client's connection pool). A revoked global privilege stays in effect for sessions that were already connected: after `REVOKE SELECT ON *.*`, a new session was refused `threads` while an open one still read it.
-- The MCP tools need no `performance_schema` grant: the tool pack and mysql-mcp-server read only `global_status` and `global_variables`, which every account can read.
+- The MCP tools need no `performance_schema` grant: the tool pack and mysql-mcp-server read only `global_status` and `global_variables`, which every account can read. The tool pack reads nothing in `sys` either. A `sys` grant alone exposed nothing in these tests; revoke it all the same unless something of yours needs it.
 - To let an account read `performance_schema.mcp_tool_calls`, grant that table alone. It lists the tool calls of every MCP account.
 - If an affected account was used by untrusted clients, treat secrets that appeared in statement text or user variables during that time as exposed, and rotate them.
 
