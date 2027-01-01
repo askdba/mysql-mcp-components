@@ -42,7 +42,7 @@ Any client of an MCP account: mysql-mcp-server, a direct MySQL client that logs 
 ## Remediation
 
 - **1:** revoke the privilege from the account or from the role that carries it: `REVOKE SYSTEM_VARIABLES_ADMIN ON *.* FROM 'mcp'@'%';` (and `SUPER`, `PERSIST_RO_VARIABLES_ADMIN`). Then end the account's existing connections (`KILL CONNECTION`, or restart the client's connection pool), as after any change to its privileges. MCP accounts should be `SELECT`-only. If such an account was used by untrusted clients, compare the global variables and `performance_schema.persisted_variables` with what you expect.
-- **2:** in 1.0.0, treat `mcp.max_execution_time_ms` as a default that a client can lift, not as a bound. The time limits that do not depend on the session variable are not affected by these forms: mysql-mcp-server's `MYSQL_QUERY_TIMEOUT_SECONDS` and the endpoint's `mcp_http.query_timeout_seconds` (default 30). On 9.7 and 26.10 only the `SET_VAR` hint form works, one statement at a time. Upgrade when a release with the fix is published: it refuses these forms and every `SET` or `SET_VAR` of a variable whose name has a non-ASCII character while a limit is set.
+- **2:** in 1.0.0, treat `mcp.max_execution_time_ms` as a default that a client can lift, not as a bound. The time limits that do not depend on the session variable are not affected by these forms: mysql-mcp-server's `MYSQL_QUERY_TIMEOUT_SECONDS` and the endpoint's `mcp_http.query_timeout_seconds` (default 30). On 9.7 and 26.10 only the `SET_VAR` hint form works, one statement at a time. Upgrade to 1.1.0 or later: it refuses these forms and every `SET` or `SET_VAR` of a variable whose name has a non-ASCII character while a limit is set.
 
 ## Credit
 
